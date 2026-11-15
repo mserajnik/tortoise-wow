@@ -20,7 +20,10 @@ bool ExtractSingleModel(std::string& origPath, std::string& fixedName, StringSet
     // >= 3.1.0 ADT MMDX section store filename.m2 filenames for corresponded .m2 file
     // nothing do
 
-    fixedName = AddCollisionSuffix(GetPlainName(origPath.c_str()), origPath);
+    std::string fixedPath = origPath;
+    char* name = GetPlainName(&fixedPath[0]);
+    fixname2(name, strlen(name));
+    fixedName = AddCollisionSuffix(name, origPath);
 
     std::string output(szWorkDirWmo);                       // Stores output filename (possible changed)
     output += "/";
@@ -29,11 +32,19 @@ bool ExtractSingleModel(std::string& origPath, std::string& fixedName, StringSet
     if (FileExists(output.c_str()))
         return true;
 
-    Model mdl(origPath);                                    // Possible changed fname
-    if (!mdl.open(failedPaths))
+    // The archives keep the spaces of a name such as "RazorFen Leanto03.m2";
+    // the spelling with underscores is the fallback.
+    Model mdl(origPath);
+    if (mdl.open(failedPaths))
+        return mdl.ConvertToVMAPModel(output.c_str());
+    if (fixedPath == origPath)
         return false;
 
-    return mdl.ConvertToVMAPModel(output.c_str());
+    Model fixedMdl(fixedPath);
+    if (!fixedMdl.open(failedPaths))
+        return false;
+    failedPaths.erase(origPath);
+    return fixedMdl.ConvertToVMAPModel(output.c_str());
 }
 
 void ExtractGameobjectModels()
@@ -63,7 +74,6 @@ void ExtractGameobjectModels()
 
         fixnamen((char*)path.c_str(), path.size());
         char* name = GetPlainName((char*)path.c_str());
-        fixname2(name, strlen(name));
 
         char const* ch_ext = GetExtension(name);
         if (!ch_ext)
@@ -76,6 +86,7 @@ void ExtractGameobjectModels()
         if (!strcmp(ch_ext, ".wmo"))
         {
             result = ExtractSingleWmo(path);
+            fixname2(name, strlen(name));
             listName = AddCollisionSuffix(name, path);
         }
         else if (!strcmp(ch_ext, ".mdl"))

@@ -59,8 +59,9 @@ void strToLower(char* str);
 bool ExtractSingleWmo(std::string& fname);
 std::string DoodadSetFileName(std::string name, uint32 doodadSet);
 
-/* @param origPath = original path of the model, cleaned with fixnamen and fixname2
- * @param fixedName = will store the translated name (if changed)
+/* @param origPath = original path of the model, cleaned with fixnamen
+ * @param fixedName = will store the translated name (if changed), with
+ *                    fixname2 on the file name
  * @param failedPaths = Set to collect errors
  */
 bool ExtractSingleModel(std::string& origPath, std::string& fixedName, StringSet& failedPaths);
