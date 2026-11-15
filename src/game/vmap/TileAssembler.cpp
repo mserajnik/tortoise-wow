@@ -85,11 +85,16 @@ bool TileAssembler::convertWorld2()
                 if (!calculateTransformedBound(entry->second))
                     break;
             }
-            else if (entry->second.flags & MOD_WORLDSPAWN) // WMO maps and terrain maps use different origin, so we need to adapt :/
+            else
             {
-                // TODO: remove extractor hack and uncomment below line:
-                // entry->second.iPos += Vector3(533.33333f*32, 533.33333f*32, 0.f);
-                entry->second.iBound = entry->second.iBound + Vector3(533.33333f * 32, 533.33333f * 32, 0.f);
+                if (entry->second.flags & MOD_WORLDSPAWN) // WMO maps and terrain maps use different origin, so we need to adapt :/
+                {
+                    // TODO: remove extractor hack and uncomment below line:
+                    // entry->second.iPos += Vector3(533.33333f*32, 533.33333f*32, 0.f);
+                    entry->second.iBound = entry->second.iBound + Vector3(533.33333f * 32, 533.33333f * 32, 0.f);
+                }
+                if (!calculateTransformedBound(entry->second))
+                    break;
             }
 
             mapSpawns.push_back(&(entry->second));
@@ -295,8 +300,9 @@ bool TileAssembler::calculateTransformedBound(ModelSpawn& spawn)
     if (!raw_model.Read(modelFilename.c_str()))
         return false;
 
+    bool isM2 = spawn.flags & MOD_M2;
     uint32 groups = raw_model.groupsArray.size();
-    if (groups != 1)
+    if (isM2 && groups != 1)
         printf("Warning: '%s' does not seem to be a M2 model!\n", modelFilename.c_str());
 
     AABox modelBound;
@@ -307,7 +313,8 @@ bool TileAssembler::calculateTransformedBound(ModelSpawn& spawn)
 
         if (vertices.empty())
         {
-            std::cout << "error: model '" << spawn.name << "' has no geometry!" << std::endl;
+            if (isM2)
+                std::cout << "error: model '" << spawn.name << "' has no geometry!" << std::endl;
             continue;
         }
 
@@ -320,6 +327,15 @@ bool TileAssembler::calculateTransformedBound(ModelSpawn& spawn)
             else
                 modelBound.merge(v);
         }
+    }
+
+    // A WMO keeps the bound of its placement and grows it to hold all of its
+    // collision, which doodads and some groups reach beyond.
+    if (!isM2)
+    {
+        if (!boundEmpty)
+            spawn.iBound.merge(modelBound + spawn.iPos);
+        return true;
     }
 
     spawn.iBound = modelBound + spawn.iPos;
