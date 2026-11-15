@@ -70,27 +70,18 @@ bool Model::open(StringSet& failedPaths)
     return true;
 }
 
-void Model::ScaleRotateTranslate(float scale, Vec3D rot, float w, Vec3D pos)
+// Places a WMO doodad in the axes of the WMO, which are the file axes of the
+// bounding vertices before fixCoordSystem.
+void Model::ScaleRotateTranslate(float scale, Quaternion const& rot, Vec3D const& pos)
 {
-    Vec3D vdir(-rot.z,rot.x,rot.y);
+    // quaternionRotate builds the transpose of the rotation matrix of its
+    // quaternion, so it gets the conjugate.
+    Matrix m;
+    m.quaternionRotate(Quaternion(-rot.x, -rot.y, -rot.z, rot.w));
     for (uint32 vpos = 0; vpos < header.nBoundingVertices; ++vpos)
     {
-        // Scale
-        vertices[vpos].x *= scale;
-        vertices[vpos].y *= -scale;
-        vertices[vpos].z *= -scale;
-        // Rotate
-        Matrix m;
-        Quaternion q(vdir, w);
-        m.quaternionRotate(q);
-        vertices[vpos] = m * vertices[vpos];
-        // Translate
-        vertices[vpos].x += pos.x;
-        vertices[vpos].y += pos.y;
-        vertices[vpos].z += pos.z;
-        float temp = vertices[vpos].y;
-        vertices[vpos].y = -vertices[vpos].z;
-        vertices[vpos].z = temp;
+        Vec3D v(vertices[vpos].x, -vertices[vpos].z, vertices[vpos].y);
+        vertices[vpos] = m * (v * scale) + pos;
     }
 }
 

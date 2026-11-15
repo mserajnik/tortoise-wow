@@ -25,6 +25,7 @@
 #include <set>
 #include <vector>
 #include "vec3d.h"
+#include "quaternion.h"
 #include "loadlib/loadlib.h"
 
 // MOPY flags
@@ -49,8 +50,7 @@ class WMOModelInstance
 public:
     // header
     Vec3D pos;              // Position
-    float w;                // W for Quat Rotation
-    Vec3D dir;              // Direction for Quat Rotation
+    Quaternion rot;         // Orientation
     float sc;               // Scale Factor
     unsigned int d1;
 

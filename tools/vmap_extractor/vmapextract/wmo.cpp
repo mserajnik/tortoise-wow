@@ -743,22 +743,18 @@ void WMOModelInstance::init(std::string fname, MPQFile &f)
         filename.append(".m2");
     }
 
-    float ff[3],temp;
-    f.read(ff,12); // Position (X,Z,-Y)
+    float ff[4];
+    f.read(ff,12); // Position, in the axes of the WMO
     pos = Vec3D(ff[0],ff[1],ff[2]);
-    temp = pos.z;
-    pos.z = -pos.y;
-    pos.y = temp;
-    f.read(&w,4); // W component of the orientation quaternion
-    f.read(ff,12); // X, Y, Z components of the orientaton quaternion
-    dir = Vec3D(ff[0],ff[1],ff[2]);
+    f.read(ff,16); // Orientation quaternion, X, Y, Z and W
+    rot = Quaternion(ff[0],ff[1],ff[2],ff[3]);
     f.read(&sc,4); // Scale factor
     f.read(&d1,4); // (B,G,R,A) Lightning-color. 
     lcol = Vec3D(((d1&0xff0000)>>16) / 255.0f, ((d1&0x00ff00)>>8) / 255.0f, (d1&0x0000ff) / 255.0f);
     model = new Model(filename);
     StringSet s;
     if (model->open(s))
-        model->ScaleRotateTranslate(sc, dir, w, pos);
+        model->ScaleRotateTranslate(sc, rot, pos);
     else
     {
         delete model;

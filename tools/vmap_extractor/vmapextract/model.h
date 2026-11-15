@@ -21,6 +21,7 @@
 
 #include "loadlib/loadlib.h"
 #include "vec3d.h"
+#include "quaternion.h"
 //#include "mpq.h"
 #include "modelheaders.h"
 #include <vector>
@@ -45,7 +46,7 @@ class Model
 
         bool ok;
 
-        void ScaleRotateTranslate(float scale, Vec3D rot, float w, Vec3D pos);
+        void ScaleRotateTranslate(float scale, Quaternion const& rot, Vec3D const& pos);
 
         Model(std::string& filename);
         ~Model() {_unload();}
