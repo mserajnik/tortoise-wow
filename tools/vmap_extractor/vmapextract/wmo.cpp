@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cassert>
+#include <algorithm>
 #include <map>
 #include <fstream>
 #undef min
@@ -731,7 +732,11 @@ WMOInstance::WMOInstance(MPQFile& f, const char* WmoInstName, uint32 mapID, uint
 void WMOModelInstance::init(std::string fname, MPQFile &f)
 {
     filename = fname; //wxString(fname, wxConvUTF8);
-    if (!strcmp(GetExtension(GetPlainName(filename.c_str())), ".Mdx"))
+    // The client reads .mdx and .mdl doodads as .m2, whatever the case.
+    char const* ext = GetExtension(GetPlainName(filename.c_str()));
+    std::string lowerExt = ext ? ext : "";
+    std::transform(lowerExt.begin(), lowerExt.end(), lowerExt.begin(), ::tolower);
+    if (lowerExt == ".mdx" || lowerExt == ".mdl")
     {
         filename.erase(filename.length() - 4, 4);
         filename.append(".m2");
