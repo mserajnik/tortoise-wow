@@ -6,19 +6,23 @@
 #include <algorithm>
 #include <stdio.h>
 
+// Turns a .mdx or .mdl path into the .m2 path that the archives hold.
+static void ToM2Path(std::string& path)
+{
+    char const* ext = GetExtension(GetPlainName(path.c_str()));
+    if (ext && (!strcmp(ext, ".mdx") || !strcmp(ext, ".mdl")))
+        path.replace(path.length() - 4, 4, ".m2");
+}
+
+static bool MPQFileExists(std::string const& path)
+{
+    MPQFile f(path.c_str());
+    return !f.isEof();
+}
+
 bool ExtractSingleModel(std::string& origPath, std::string& fixedName, StringSet& failedPaths)
 {
-    char const* ext = GetExtension(GetPlainName(origPath.c_str()));
-
-    // < 3.1.0 ADT MMDX section store filename.mdx filenames for corresponded .m2 file
-    if (!strcmp(ext, ".mdx"))
-    {
-        // replace .mdx -> .m2
-        origPath.erase(origPath.length() - 2, 2);
-        origPath.append("2");
-    }
-    // >= 3.1.0 ADT MMDX section store filename.m2 filenames for corresponded .m2 file
-    // nothing do
+    ToM2Path(origPath);
 
     std::string fixedPath = origPath;
     char* name = GetPlainName(&fixedPath[0]);
@@ -81,6 +85,13 @@ void ExtractGameobjectModels()
 
         //strToLower(ch_ext);
 
+        // A display whose own file is missing gets no model, so it cannot take
+        // the collision of another model with the same file name.
+        std::string ownPath = path;
+        ToM2Path(ownPath);
+        if (!MPQFileExists(ownPath))
+            continue;
+
         bool result = false;
         std::string listName = name;                        // name written to temp_gameobject_models
         if (!strcmp(ch_ext, ".wmo"))
@@ -89,12 +100,7 @@ void ExtractGameobjectModels()
             fixname2(name, strlen(name));
             listName = AddCollisionSuffix(name, path);
         }
-        else if (!strcmp(ch_ext, ".mdl"))
-        {
-            // TODO: extract .mdl files, if needed
-            continue;
-        }
-        else //if (!strcmp(ch_ext, ".mdx") || !strcmp(ch_ext, ".m2"))
+        else
         {
             std::string fixedName;
             result = ExtractSingleModel(path, fixedName, failedPaths);
