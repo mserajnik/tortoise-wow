@@ -29,7 +29,7 @@
 #undef min
 #undef max
 #include "mpq_libmpq04.h"
-#include "adtfile.h" // for fixnamen
+#include "adtfile.h" // for GetPlainName and GetExtension
 using namespace std;
 extern uint16* LiqType;
 
@@ -95,8 +95,9 @@ bool WMORoot::open()
             // A block of zero-padded, zero-terminated strings. There are nModels file names in this list. They have to be .MDX!
             if (size)
             {
+                // No fixnamen over the whole chunk: it would turn the NUL
+                // padding at the end into spaces and break the last name.
                 ddnames = (char*)f.getPointer();
-                fixnamen(ddnames, size);
                 ddsize = size;
 
                 char *p=ddnames,*end=p+size;
