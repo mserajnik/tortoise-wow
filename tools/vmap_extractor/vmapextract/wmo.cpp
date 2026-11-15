@@ -32,7 +32,7 @@
 using namespace std;
 extern uint16* LiqType;
 
-WMORoot::WMORoot(std::string& filename) : filename(filename), modelis(NULL)
+WMORoot::WMORoot(std::string& filename) : doodadSet(0), filename(filename), modelis(NULL)
 {
 }
 
@@ -127,7 +127,7 @@ bool WMORoot::open()
             {
                 WMODoodadSet dds;
                 f.read(&dds, 32);
-                //doodadsets.push_back(dds);
+                doodadSets.push_back(dds);
                 //printf("|%u %s\n", dds.unused, dds.name);
             }
         }
@@ -215,6 +215,14 @@ bool WMORoot::ConvertToVMAPRootWmo(FILE* pOutfile)
 
 WMORoot::~WMORoot()
 {
+}
+
+bool WMORoot::IsDoodadInSet(unsigned int i, uint32 set) const
+{
+    if (set >= doodadSets.size())
+        return false;
+    WMODoodadSet const& dds = doodadSets[set];
+    return i >= uint32(dds.start) && i < dds.start + dds.size;
 }
 
 WMOGroup::WMOGroup(std::string& filename, WMORoot* _root) : filename(filename),
@@ -647,8 +655,15 @@ WMOInstance::WMOInstance(MPQFile& f, const char* WmoInstName, uint32 mapID, uint
 
     //-----------add_in _dir_file----------------
 
+    // d2 holds the flags in its low 16 bits and the doodad set in the high
+    // ones. A set without a file of its own adds no collision to set 0.
+    doodadset = d2 >> 16;
+    std::string name = DoodadSetFileName(WmoInstName, doodadset);
+    if (!FileExists((std::string(szWorkDirWmo) + "/" + name).c_str()))
+        name = WmoInstName;
+
     char tempname[512];
-    sprintf(tempname, "%s/%s", szWorkDirWmo, WmoInstName);
+    sprintf(tempname, "%s/%s", szWorkDirWmo, name.c_str());
     FILE* input;
     input = fopen(tempname, "r+b");
 
@@ -681,7 +696,7 @@ WMOInstance::WMOInstance(MPQFile& f, const char* WmoInstName, uint32 mapID, uint
     float scale = 1.0f;
     uint32 flags = MOD_HAS_BOUND;
     if (tileX == 65 && tileY == 65) flags |= MOD_WORLDSPAWN;
-    if (!ModelLOSMgr::IsLOSEnabled(id, WmoInstName))
+    if (!ModelLOSMgr::IsLOSEnabled(id, name))
         flags |= MOD_NO_BREAK_LOS;
 
     //write mapID, tileX, tileY, Flags, ID, Pos, Rot, Scale, Bound_lo, Bound_hi, name
@@ -696,9 +711,9 @@ WMOInstance::WMOInstance(MPQFile& f, const char* WmoInstName, uint32 mapID, uint
     fwrite(&scale, sizeof(float), 1, pDirfile);
     fwrite(&pos2, sizeof(float), 3, pDirfile);
     fwrite(&pos3, sizeof(float), 3, pDirfile);
-    uint32 nlen = strlen(WmoInstName);
+    uint32 nlen = name.size();
     fwrite(&nlen, sizeof(uint32), 1, pDirfile);
-    fwrite(WmoInstName, sizeof(char), nlen, pDirfile);
+    fwrite(name.c_str(), sizeof(char), nlen, pDirfile);
 
     /* fprintf(pDirfile,"%s/%s %f,%f,%f_%f,%f,%f 1.0 %d %d %d,%d %d\n",
         MapName,

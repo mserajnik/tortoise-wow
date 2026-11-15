@@ -67,6 +67,14 @@ public:
 };
 
 
+struct WMODoodadSet
+{
+    char name[0x14]; // set name
+    int start; // index of first doodad instance in this set
+    uint32 size; // number of doodad instances in this set
+    int unused; // unused? (always 0)
+};
+
 class WMORoot
 {
     public:
@@ -75,14 +83,18 @@ class WMORoot
         float bbcorn1[3];
         float bbcorn2[3];
 
+        // The client draws the doodads of set 0 and of the placement's set.
+        uint32 doodadSet;
+
         WMORoot(std::string& filename);
         ~WMORoot();
 
         bool open();
         bool ConvertToVMAPRootWmo(FILE* output);
+        bool IsDoodadInSet(unsigned int i, uint32 set) const;
         Model* GetDoodadModel(unsigned int i)
         {
-            if (i >= nModels)
+            if (i >= nModels || (!IsDoodadInSet(i, 0) && !IsDoodadInSet(i, doodadSet)))
                 return NULL;
             return modelis[i]->model;
         }
@@ -90,6 +102,7 @@ class WMORoot
         std::string filename;
         char outfilename;
         std::vector<std::string> doodadModels;
+        std::vector<WMODoodadSet> doodadSets;
         WMOModelInstance** modelis;
 };
 
@@ -107,14 +120,6 @@ struct WMOLiquidVert
     uint16 unk1;
     uint16 unk2;
     float height;
-};
-
-struct WMODoodadSet
-{
-    char name[0x14]; // set name
-    int start; // index of first doodad instance in this set
-    uint32 size; // number of doodad instances in this set
-    int unused; // unused? (always 0)
 };
 
 class WMOGroup

@@ -286,6 +286,50 @@ void FixZepp(WMOGroup& g)
         ZeppFixVect(g.MOVT + 3 * i);
 }
 
+// Turns "Farm.wmo" into "Farm_s5.wmo", the file with the doodads of set 5.
+std::string DoodadSetFileName(std::string name, uint32 doodadSet)
+{
+    if (!doodadSet)
+        return name;
+
+    char suffix[16];
+    snprintf(suffix, sizeof(suffix), "_s%u", doodadSet);
+    size_t dot = name.rfind('.');
+    name.insert(dot == std::string::npos ? name.size() : dot, suffix);
+    return name;
+}
+
+static bool WriteVmapWmo(WMORoot& root, std::vector<WMOGroup*> const& groups, char const* fileName)
+{
+    FILE* output = fopen(fileName, "wb");
+    if (!output)
+    {
+        printf("couldn't open %s for writing!\n", fileName);
+        return false;
+    }
+
+    root.ConvertToVMAPRootWmo(output);
+    int Wmo_nVertices = 0;
+    for (WMOGroup* group : groups)
+        Wmo_nVertices += group->ConvertToVMAPGroupWmo(output, &root, preciseVectorData);
+
+    fseek(output, 8, SEEK_SET); // store the correct no of vertices
+    fwrite(&Wmo_nVertices, sizeof(int), 1, output);
+    fclose(output);
+    return true;
+}
+
+// Returns true when a group references a doodad of the root's current set that
+// has collision.
+static bool DoodadSetHasCollision(WMORoot& root, std::vector<WMOGroup*> const& groups)
+{
+    for (WMOGroup* group : groups)
+        for (int i = 0; i < group->nDoodads; ++i)
+            if (root.IsDoodadInSet(group->doodads[i], root.doodadSet) && root.GetDoodadModel(group->doodads[i]))
+                return true;
+    return false;
+}
+
 bool ExtractSingleWmo(std::string& fname)
 {
     // Copy files from archive
@@ -334,53 +378,50 @@ bool ExtractSingleWmo(std::string& fname)
         return true;
 	}
 
-    FILE* output = fopen(szLocalFile, "wb");
-    if (!output)
+    std::vector<WMOGroup*> groups;
+    //printf("root has %d groups\n", froot->nGroups);
+    for (uint32 i = 0; i < froot.nGroups; ++i)
     {
-        printf("couldn't open %s for writing!\n", szLocalFile);
-        return false;
+        char temp[1024];
+        strcpy(temp, fname.c_str());
+        temp[fname.length() - 4] = 0;
+        char groupFileName[1024];
+        sprintf(groupFileName, "%s_%03d.wmo", temp, i);
+        //printf("Trying to open groupfile %s\n",groupFileName);
+
+        string s = groupFileName;
+        WMOGroup* fgroup = new WMOGroup(s, &froot);
+        groups.push_back(fgroup);
+        if (!fgroup->open())
+        {
+            printf("Could not open all Group file for: %s\n", plain_name);
+            file_ok = false;
+            break;
+        }
+
+        // By path, not by output name: Turtle has a second transport_zeppelin.wmo
+        // (transports\zeppelin\), and the fix was written for the stock one.
+        if (NormalizeModelPath(fname) == "world\\wmo\\transports\\transport_zeppelin\\transport_zeppelin.wmo")
+            FixZepp(*fgroup);
     }
 
-    froot.ConvertToVMAPRootWmo(output);
-    int Wmo_nVertices = 0;
-    //printf("root has %d groups\n", froot->nGroups);
-    if (froot.nGroups != 0)
+    // One file with the doodads of set 0, and one more for every other set
+    // that adds doodad collision.
+    bool success = true;
+    if (file_ok)
     {
-        for (uint32 i = 0; i < froot.nGroups; ++i)
+        success = WriteVmapWmo(froot, groups, szLocalFile);
+        for (uint32 set = 1; success && set < froot.nDoodadSets; ++set)
         {
-            char temp[1024];
-            strcpy(temp, fname.c_str());
-            temp[fname.length() - 4] = 0;
-            char groupFileName[1024];
-            sprintf(groupFileName, "%s_%03d.wmo", temp, i);
-            //printf("Trying to open groupfile %s\n",groupFileName);
-
-            string s = groupFileName;
-            WMOGroup fgroup(s, &froot);
-            if (!fgroup.open())
-            {
-                printf("Could not open all Group file for: %s\n", plain_name);
-                file_ok = false;
-                break;
-            }
-
-            // By path, not by output name: Turtle has a second transport_zeppelin.wmo
-            // (transports\zeppelin\), and the fix was written for the stock one.
-            if (NormalizeModelPath(fname) == "world\\wmo\\transports\\transport_zeppelin\\transport_zeppelin.wmo")
-                FixZepp(fgroup);
-
-            Wmo_nVertices += fgroup.ConvertToVMAPGroupWmo(output, &froot, preciseVectorData);
+            froot.doodadSet = set;
+            if (DoodadSetHasCollision(froot, groups))
+                success = WriteVmapWmo(froot, groups, DoodadSetFileName(szLocalFile, set).c_str());
         }
     }
 
-    fseek(output, 8, SEEK_SET); // store the correct no of vertices
-    fwrite(&Wmo_nVertices, sizeof(int), 1, output);
-    fclose(output);
-
-    // Delete the extracted file in the case of an error
-    if (!file_ok)
-        remove(szLocalFile);
-    return true;
+    for (WMOGroup* group : groups)
+        delete group;
+    return success;
 }
 
 void ParsMapFiles()
