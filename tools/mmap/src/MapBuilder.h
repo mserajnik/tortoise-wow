@@ -82,6 +82,8 @@ namespace MMAP
 
             bool IsBusy();
 
+            bool HasErrors() const { return m_anyError.load(); }
+
             void buildGameObject(std::string modelName, uint32 displayId);
             void buildTransports();
 
@@ -115,6 +117,9 @@ namespace MMAP
             bool m_bigBaseUnit;
 
             std::atomic<bool> m_cancel;
+            // Set by every failure that leaves a file of the run missing or
+            // incomplete.
+            std::atomic<bool> m_anyError;
             std::vector<TileBuilder*> workers;
 
             ProducerConsumerQueue<TileInfo> m_tileQueue;

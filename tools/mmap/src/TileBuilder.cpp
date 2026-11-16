@@ -239,8 +239,9 @@ namespace MMAP
                 if (!navMesh->init(&tileInfo.m_navMeshParams))
                 {
                     printf("[Map %03i] Failed creating navmesh for tile %i,%i !\n", tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY);
+                    m_mapBuilder->m_anyError.store(true);
                     dtFreeNavMesh(navMesh);
-                    return;
+                    continue;
                 }
 
                 buildTile(tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY, navMesh, tileInfo.m_curTile, tileInfo.m_tileCount);

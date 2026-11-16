@@ -348,6 +348,12 @@ int main(int argc, char** argv)
         std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     }
 
+    // Scripts take 1 for success, so a run with errors returns 2.
+    if (builder.HasErrors())
+    {
+        printf("Movemap build finished with errors. Some navmesh files are missing or incomplete.\n");
+        return silent ? 2 : finish("Press any key to close...", 2);
+    }
 
     return silent ? 1 : finish("Movemap build is complete!", 1);
 }

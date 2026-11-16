@@ -35,7 +35,7 @@ namespace MMAP
 
     MapBuilder::MapBuilder(bool skipLiquid, bool skipContinents, bool skipJunkMaps, bool skipBattlegrounds, bool debugOutput, bool bigBaseUnit, bool quick, const char* offMeshFilePath) :
         m_terrainBuilder(nullptr), m_debugOutput(debugOutput), m_offMeshFilePath(offMeshFilePath), m_skipContinents(skipContinents), m_skipJunkMaps(skipJunkMaps),
-        m_skipBattlegrounds(skipBattlegrounds), m_quick(quick), m_bigBaseUnit(bigBaseUnit), m_rcContext(nullptr), m_cancel(false)
+        m_skipBattlegrounds(skipBattlegrounds), m_quick(quick), m_bigBaseUnit(bigBaseUnit), m_rcContext(nullptr), m_cancel(false), m_anyError(false)
     {
         m_terrainBuilder = new TerrainBuilder(skipLiquid, quick);
 
@@ -385,6 +385,7 @@ namespace MMAP
         if (!navMesh->init(&navMeshParams))
         {
             printf("[Map %03i] Failed creating navmesh!                   \n", mapID);
+            m_anyError.store(true);
             dtFreeNavMesh(navMesh);
             navMesh = nullptr;
             return;
