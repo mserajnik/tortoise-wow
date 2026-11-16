@@ -625,7 +625,10 @@ int main(int argc, char** argv)
     {
         MPQArchive* archive = new MPQArchive(archiveNames[i].c_str());
         if (!gOpenArchives.size() || gOpenArchives.front() != archive)
+        {
             delete archive;
+            success = false;
+        }
     }
 
     if (gOpenArchives.empty())
@@ -670,14 +673,15 @@ int main(int argc, char** argv)
     }
 
     printf("\n");
+    delete [] LiqType;
     if (!success)
     {
         printf("ERROR: Extract for %s. Work NOT complete.\n   Precise vector data=%d.\nPress any key.\n", szRawVMAPMagic, preciseVectorData);
         getchar();
+        return 1;
     }
 
     printf("Extract for %s. Work complete. No errors.\n", szRawVMAPMagic);
-    delete [] LiqType;
     return 0;
 }
 
