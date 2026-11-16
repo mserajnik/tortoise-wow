@@ -19,6 +19,7 @@
 #define _CRT_SECURE_NO_DEPRECATE
 
 #include <stdio.h>
+#include <cerrno>
 #include <deque>
 #include <set>
 #include <cstdlib>
@@ -73,6 +74,8 @@ uint16* LiqType;
 char output_path[128] = ".";
 char input_path[128] = ".";
 uint32 maxAreaId = 0;
+// Set by failures that leave the extracted data incomplete.
+bool anyError = false;
 
 //**************************************************
 // Extractor options
@@ -148,10 +151,30 @@ static std::unordered_multimap<uint32, std::pair<uint32, uint32>> shangAdts =
 void CreateDir(const std::string& Path)
 {
 #ifdef _WIN32
-    _mkdir(Path.c_str());
+    int result = _mkdir(Path.c_str());
 #else
-    mkdir(Path.c_str(), 0777);
+    int result = mkdir(Path.c_str(), 0777);
 #endif
+    if (result != 0 && errno != EEXIST)
+    {
+        printf("Can't create the directory '%s'\n", Path.c_str());
+        anyError = true;
+    }
+}
+
+// Closes an output file; returns `false` and deletes the file if writing to it
+// failed.
+bool CloseOutputFile(FILE* output, char const* filename)
+{
+    bool written = !ferror(output);
+    if (fclose(output) != 0)
+        written = false;
+    if (!written)
+    {
+        printf("Can't write the output file '%s'\n", filename);
+        remove(filename);
+    }
+    return written;
 }
 
 bool FileExists(const char* FileName)
@@ -860,6 +883,7 @@ bool ConvertADT(char* filename, char* filename2, uint32 mapId, int cell_y, int c
     if (!output)
     {
         printf("Can't create the output file '%s'\n", filename2);
+        anyError = true;
         return false;
     }
     fwrite(&map, sizeof(map), 1, output);
@@ -908,7 +932,11 @@ bool ConvertADT(char* filename, char* filename2, uint32 mapId, int cell_y, int c
     // store hole data
     fwrite(holes, map.holesSize, 1, output);
 
-    fclose(output);
+    if (!CloseOutputFile(output, filename2))
+    {
+        anyError = true;
+        return false;
+    }
 
     return true;
 }
@@ -951,6 +979,8 @@ void ExtractMapsFromMpq()
                     continue;
                 sprintf(mpq_filename, "World\\Maps\\%s\\%s_%u_%u.adt", map_ids[z].name, map_ids[z].name, x, y);
                 sprintf(output_filename, "%s/maps/%03u%02u%02u.map", output_path, map_ids[z].id, y, x);
+                // Only a failed write counts as an error: the WDTs of the
+                // client list ADTs that the client does not have.
                 ConvertADT(mpq_filename, output_filename, map_ids[z].id, y, x);
             }
             // draw progress bar
@@ -967,13 +997,18 @@ bool ExtractFile(char const* mpq_name, std::string const& filename)
     if (!output)
     {
         printf("Can't create the output file '%s'\n", filename.c_str());
+        anyError = true;
         return false;
     }
     MPQFile m(mpq_name);
     if (!m.isEof())
         fwrite(m.getPointer(), 1, m.getSize(), output);
 
-    fclose(output);
+    if (!CloseOutputFile(output, filename.c_str()))
+    {
+        anyError = true;
+        return false;
+    }
     return true;
 }
 
@@ -987,7 +1022,8 @@ void ExtractDBCFiles()
     for (ArchiveSet::iterator i = gOpenArchives.begin(); i != gOpenArchives.end(); ++i)
     {
         vector<string> files;
-        (*i)->GetFileListTo(files);
+        if (!(*i)->GetFileListTo(files))
+            anyError = true;
         for (vector<string>::iterator iter = files.begin(); iter != files.end(); ++iter)
             if (iter->rfind(".dbc") == iter->length() - strlen(".dbc"))
                 dbcfiles.insert(*iter);
@@ -1017,8 +1053,23 @@ void LoadCommonMPQFiles()
     for (int i = 0; i < count; ++i)
     {
         sprintf(filename, "%s/Data/%s", input_path, CONF_mpq_list[i]);
-        if (ResolveMPQFilename(filename))
-            new MPQArchive(filename);
+        if (!ResolveMPQFilename(filename))
+        {
+            // Patch archives are optional.
+            if (strncmp(CONF_mpq_list[i], "patch", strlen("patch")) != 0)
+            {
+                printf("Can't open the archive '%s'\n", filename);
+                anyError = true;
+            }
+            continue;
+        }
+
+        MPQArchive* archive = new MPQArchive(filename);
+        if (gOpenArchives.empty() || gOpenArchives.front() != archive)
+        {
+            delete archive;
+            anyError = true;
+        }
     }
 }
 
@@ -1049,6 +1100,12 @@ int main(int argc, char* arg[])
 
     // Close MPQs
     CloseMPQFiles();
+
+    if (anyError)
+    {
+        printf("Extraction finished with errors, the extracted data is incomplete.\n");
+        return 1;
+    }
 
     return 0;
 }
