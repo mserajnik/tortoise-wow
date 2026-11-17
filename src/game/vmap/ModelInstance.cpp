@@ -185,11 +185,8 @@ bool ModelInstance::GetLiquidLevel(const G3D::Vector3& p, LocationInfo& info, fl
 
     if (info.hitModel->GetLiquidLevel(pModel, zLevel))
     {
-        // calculate world height (zDist in model coords):
-        // despite making little sense, there ARE some (slightly) tilted WMOs...
-        // we can only determine liquid height in LOCAL z-direction (heightmap data),
-        // so with increasing tilt, liquid calculation gets increasingly wrong...not my fault, really :p
-        liqHeight = (zLevel - pModel.z) * iScale + p.z;
+        // The liquid surface point in model coordinates, back into the world.
+        liqHeight = (Vector3(pModel.x, pModel.y, zLevel) * iInvRot * iScale + iPos).z;
         return true;
     }
 
