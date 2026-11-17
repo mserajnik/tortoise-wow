@@ -21,6 +21,8 @@
 #include "BIH.h"
 #include "VMapDefinitions.h"
 
+#include <algorithm>
+#include <cmath>
 #include <set>
 #include <iomanip>
 #include <sstream>
@@ -100,6 +102,8 @@ bool TileAssembler::convertWorld2()
             mapSpawns.push_back(&(entry->second));
             spawnedModelFiles.insert(entry->second.name);
         }
+
+        addSpawnsToCoveredTiles(mapSpawns, *map_iter->second);
 
         printf("Creating map tree...\n");
         BIH pTree;
@@ -286,6 +290,50 @@ uint32 TileAssembler::uniqueSpawnId(MapSpawns& map, ModelSpawn const& spawn)
     remapped.push_back(copy);
     ++iRemappedSpawns;
     return copy.ID;
+}
+
+// The client data lists some WMOs in one ADT only, although they reach into
+// others (the Slag Pit cave in Searing Gorge covers four tiles and is listed
+// in one). The server and MoveMapGen load the models of a tile from its own
+// file, so they missed the parts in the other tiles. Each WMO spawn now goes
+// into every tile its bound covers. A spawn that several ADTs list keeps its
+// one id and is added only to the tiles that lack it. Some WMOs are placed
+// twice at the same spot under two ids, each listed in another ADT; a tile
+// that holds one of them already holds the whole model and gets no copy.
+void TileAssembler::addSpawnsToCoveredTiles(std::vector<ModelSpawn*> const& spawns, MapSpawns& map)
+{
+    // Internal coordinates: the first tile index follows y, the second x.
+    auto tileIndex = [](float coord)
+    {
+        int index = int(std::floor(coord / 533.33333f));
+        return uint32(std::min(std::max(index, 0), 63));
+    };
+
+    for (ModelSpawn const* spawn : spawns)
+    {
+        if (spawn->flags & (MOD_M2 | MOD_WORLDSPAWN))
+            continue;
+
+        AABox const& bound = spawn->getBounds();
+        for (uint32 x = tileIndex(bound.low().y); x <= tileIndex(bound.high().y); ++x)
+        {
+            for (uint32 y = tileIndex(bound.low().x); y <= tileIndex(bound.high().x); ++y)
+            {
+                uint32 tileId = StaticMapTree::packTileID(x, y);
+                pair<TileMap::iterator, TileMap::iterator> range = map.TileEntries.equal_range(tileId);
+                bool listed = false;
+                for (TileMap::iterator it = range.first; it != range.second && !listed; ++it)
+                {
+                    ModelSpawn const& other = map.UniqueEntries.at(it->second);
+                    listed = other.ID == spawn->ID
+                        || (other.name == spawn->name && (other.iPos - spawn->iPos).squaredLength() < 0.25f);
+                }
+
+                if (!listed)
+                    map.TileEntries.insert(pair<uint32 const, uint32>(tileId, spawn->ID));
+            }
+        }
+    }
 }
 
 bool TileAssembler::calculateTransformedBound(ModelSpawn& spawn)

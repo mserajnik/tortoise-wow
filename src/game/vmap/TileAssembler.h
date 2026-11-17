@@ -105,6 +105,7 @@ namespace VMAP
             uint32 iRemappedSpawns = 0;
 
             uint32 uniqueSpawnId(MapSpawns& map, ModelSpawn const& spawn);
+            void addSpawnsToCoveredTiles(std::vector<ModelSpawn*> const& spawns, MapSpawns& map);
 
         public:
             TileAssembler(std::string const& pSrcDirName, std::string const& pDestDirName);
