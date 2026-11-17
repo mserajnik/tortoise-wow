@@ -835,22 +835,24 @@ namespace MMAP
                 float WalkableSlopeAngle = 75.0f;
                 int RawIncludeLimitsOnRasterizeTriangles = 0;
                 bool bIncludeLimitsOnRasterizeTriangles = false;
+                float WalkableSlopeAngleModels = 61.0f;
 
-                int ParamsParsed = sscanf(buf, "%d, %f, %f, %f, %d", 
+                int ParamsParsed = sscanf(buf, "%d, %f, %f, %f, %d, %f", 
                     &MapId, 
                     &agentMaxClimbModelTerrainTransition, 
                     &agentMaxClimbTerrain, 
                     &WalkableSlopeAngle,
-                    &RawIncludeLimitsOnRasterizeTriangles
+                    &RawIncludeLimitsOnRasterizeTriangles,
+                    &WalkableSlopeAngleModels
                     );
 
-                if (ParamsParsed != 5)
+                if (ParamsParsed != 5 && ParamsParsed != 6)
                 {
                     printf(" Invalid line, when parsing \"%s\" config. Line: \"%s\"\n", gMapSettingsFilename.c_str(), buf);
                     continue;
                 }
                 bIncludeLimitsOnRasterizeTriangles = !!RawIncludeLimitsOnRasterizeTriangles;
-                SettingCollection.insert_or_assign(MapId, MapSettings{ agentMaxClimbModelTerrainTransition , agentMaxClimbTerrain, WalkableSlopeAngle, bIncludeLimitsOnRasterizeTriangles });
+                SettingCollection.insert_or_assign(MapId, MapSettings{ agentMaxClimbModelTerrainTransition , agentMaxClimbTerrain, WalkableSlopeAngle, bIncludeLimitsOnRasterizeTriangles, WalkableSlopeAngleModels });
 			}
 
 			fclose(fp);

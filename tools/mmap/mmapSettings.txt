@@ -1,4 +1,4 @@
-# MapID, agentMaxClimbModelTerrainTransition, agentMaxClimbTerrain, WalkableSlopeAngle, bIncludeLimitsOnRasterizeTriangles
+# MapID, agentMaxClimbModelTerrainTransition, agentMaxClimbTerrain, WalkableSlopeAngle, bIncludeLimitsOnRasterizeTriangles[, WalkableSlopeAngleModels]
 # Default:
-# 0, 1.2, 1.8, 75, 0
+# 0, 1.2, 1.8, 75, 0, 61
 189, 1.2, 1.8, 75, 1

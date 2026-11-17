@@ -131,6 +131,7 @@ namespace MMAP
         float agentMaxClimbTerrain;
         float WalkableSlopeAngle;
         bool bIncludeLimitsOnRasterizeTriangles;
+        float WalkableSlopeAngleModels;
     };
 
     class MapBuilderConfig
