@@ -131,11 +131,12 @@ namespace MMAP
             m_debugOutput(debugOutput),
             m_mapBuilder(mapBuilder),
             m_terrainBuilder(nullptr),
-            m_workerThread(&TileBuilder::WorkerThread, this),
             m_rcContext(nullptr)
         {
             m_terrainBuilder = new TerrainBuilder(skipLiquid, quick);
             m_rcContext = new rcContext(false);
+            // Start the thread last: it uses the members above.
+            m_workerThread = std::thread(&TileBuilder::WorkerThread, this);
         }
 
         ~TileBuilder()
