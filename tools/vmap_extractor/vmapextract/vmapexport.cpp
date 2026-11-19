@@ -330,6 +330,49 @@ static bool DoodadSetHasCollision(WMORoot& root, std::vector<WMOGroup*> const& g
     return false;
 }
 
+// The client fills an indoor group (MOGP flag 0x2000) that has a liquid type
+// (groupLiquid) but no liquid surface of its own (MLIQ) with liquid. Turtle
+// WoW uses such groups as submerged passages between groups that hold water.
+// The server and the navmesh read liquid only from MLIQ, so each such group
+// gets the surface of its neighbouring water: the lowest MLIQ surface of a
+// group whose box touches its box and that lies above its bottom.
+static void FloodSubmergedGroups(std::vector<WMOGroup*> const& groups)
+{
+    float const tolerance = 0.5f;
+    std::vector<std::pair<WMOGroup*, float>> flooded;
+    for (WMOGroup* group : groups)
+    {
+        if (!(group->mogpFlags & 0x2000) || group->liquidType == 15 || group->hlq)
+            continue;
+
+        bool found = false;
+        float level = 0.0f;
+        for (WMOGroup* other : groups)
+        {
+            float top;
+            if (other == group || !other->LiquidTop(top) || top <= group->bbcorn1[2])
+                continue;
+
+            bool touch = true;
+            for (int i = 0; i < 3; ++i)
+                if (group->bbcorn1[i] > other->bbcorn2[i] + tolerance || other->bbcorn1[i] > group->bbcorn2[i] + tolerance)
+                    touch = false;
+            if (touch && (!found || top < level))
+            {
+                level = top;
+                found = true;
+            }
+        }
+        if (found)
+            flooded.emplace_back(group, level);
+    }
+
+    // Flooded only now, so that no group takes its water from another
+    // flooded group.
+    for (auto const& f : flooded)
+        f.first->Flood(f.second);
+}
+
 bool ExtractSingleWmo(std::string& fname)
 {
     // Copy files from archive
@@ -410,6 +453,7 @@ bool ExtractSingleWmo(std::string& fname)
     bool success = true;
     if (file_ok)
     {
+        FloodSubmergedGroups(groups);
         success = WriteVmapWmo(froot, groups, szLocalFile);
         for (uint32 set = 1; success && set < froot.nDoodadSets; ++set)
         {

@@ -158,6 +158,8 @@ class WMOGroup
 
         bool open();
         int ConvertToVMAPGroupWmo(FILE* output, WMORoot* rootWMO, bool pPreciseVectorData);
+        bool LiquidTop(float& top) const;
+        void Flood(float level);
         void WriteDoodadsTriangles(FILE* output, int indexShift);
         void WriteDoodadsVertices(FILE* output);
     private:

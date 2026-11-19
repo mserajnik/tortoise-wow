@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cassert>
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <fstream>
 #undef min
@@ -622,6 +623,61 @@ int WMOGroup::ConvertToVMAPGroupWmo(FILE* output, WMORoot* rootWMO, bool pPrecis
     }
 
     return nColTriangles;
+}
+
+// Returns the highest point of the group's own liquid surface (MLIQ),
+// counting only the vertices of tiles that hold liquid.
+bool WMOGroup::LiquidTop(float& top) const
+{
+    if (!hlq)
+        return false;
+
+    bool found = false;
+    for (int ty = 0; ty < hlq->ytiles; ++ty)
+        for (int tx = 0; tx < hlq->xtiles; ++tx)
+        {
+            if ((LiquBytes[ty * hlq->xtiles + tx] & 0xF) == 15)
+                continue;
+            for (int vy = ty; vy <= ty + 1; ++vy)
+                for (int vx = tx; vx <= tx + 1; ++vx)
+                {
+                    float h = LiquEx[vy * hlq->xverts + vx].height;
+                    if (!found || top < h)
+                        top = h;
+                    found = true;
+                }
+        }
+    return found;
+}
+
+// Gives the group a flat liquid surface at `level` over its whole box, for a
+// group that has no liquid surface of its own.
+void WMOGroup::Flood(float level)
+{
+    float const tileSize = CHUNKSIZE / 8.0f;
+    hlq = new WMOLiquidHeader();
+    hlq->xtiles = std::max(1, int(ceil((bbcorn2[0] - bbcorn1[0]) / tileSize)));
+    hlq->ytiles = std::max(1, int(ceil((bbcorn2[1] - bbcorn1[1]) / tileSize)));
+    hlq->xverts = hlq->xtiles + 1;
+    hlq->yverts = hlq->ytiles + 1;
+    hlq->pos_x = bbcorn1[0];
+    hlq->pos_y = bbcorn1[1];
+    hlq->pos_z = level;
+    hlq->type = 0;
+
+    int nVerts = hlq->xverts * hlq->yverts;
+    LiquEx = new WMOLiquidVert[nVerts];
+    for (int i = 0; i < nVerts; ++i)
+    {
+        LiquEx[i].unk1 = 0;
+        LiquEx[i].unk2 = 0;
+        LiquEx[i].height = level;
+    }
+    LiquEx_size = sizeof(WMOLiquidVert) * nVerts;
+
+    // Low nibble 0: a tile that holds liquid.
+    LiquBytes = new char[hlq->xtiles * hlq->ytiles]();
+    liquflags |= 1;
 }
 
 WMOGroup::~WMOGroup()
