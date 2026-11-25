@@ -91,6 +91,10 @@ namespace MMAP
         bool IsTerrainTriangle(int tri) const { return tri < vmapFirstTriangle || tri >=  vmapLastTriangle; }
         int vmapFirstTriangle;
         int vmapLastTriangle;
+
+        // first triangle and name of each model group, for the solid-model rule's log (--navGrid only)
+        std::vector<int> modelTriStart;
+        std::vector<std::string> modelTriName;
     };
 
     class TerrainBuilder

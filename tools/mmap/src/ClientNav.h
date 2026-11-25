@@ -115,6 +115,14 @@ namespace MMAP
         // Overlap intervals of every triangle under the point's footprint.
         void hitsAt(float x, float z, std::vector<CnHit>& out) const;
 
+        // The nearest triangle along a ray from o in the unit direction d within maxLen, seen from either
+        // side, or -1; t is its distance. skipTerrain leaves out the terrain triangles.
+        int rayFirst(const float* o, const float* d, float maxLen, float& t, bool skipTerrain) const;
+
+        // The first model face straight above the point (within maxLen) is met from behind: the point lies
+        // under the back of a model face, as inside a solid model or a floor slab. tri: that face.
+        bool underBack(float x, float y, float z, float maxLen, int& tri) const;
+
         // Levels at a point from its hits, highest first.
         void levelsAt(float x, float z, const std::vector<CnHit>& hits, std::vector<CnLevel>& out) const;
 
@@ -165,7 +173,22 @@ namespace MMAP
         std::vector<uint32_t> start;  // per cell, index of its first level; size w*w+1
         std::vector<CnLevel> levels;  // per cell ascending by t
 
+        // The level pairs of neighbouring cells whose move succeeds one way only: from a to b when f, from b
+        // to a when g. The links hold only the pairs that succeed both ways.
+        struct OneWay { uint32_t a, b; uint8_t f, g; };
+        std::vector<OneWay> oneway;
+
         void build(const CnWorld& world, int cells, float originX, float originZ, float cellSize, CnStats& st);
+
+        // The areas: the sets of levels that the links join. area[k] is the area of level k; the areas are
+        // numbered 0 to count-1 in the order of their first level, so the same grid gives the same numbers.
+        int areas(std::vector<int>& area) const;
+
+        // The cell of every level.
+        void cells(std::vector<uint32_t>& cellOf) const;
+
+        // Removes the levels with drop[k] != 0, their links and the one-way pairs that touch them.
+        void dropLevels(const std::vector<uint8_t>& drop);
     };
 }
 

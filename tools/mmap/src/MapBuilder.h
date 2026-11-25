@@ -19,7 +19,9 @@
 #ifndef _MAP_BUILDER_H
 #define _MAP_BUILDER_H
 
+#include <array>
 #include <atomic>
+#include <mutex>
 #include <vector>
 #include <set>
 #include <map>
@@ -28,6 +30,7 @@
 #include "IntermediateValues.h"
 
 #include "TileBuilder.h"
+#include "ClientSolids.h"
 #include "IVMapManager.h"
 #include "WorldModel.h"
 
@@ -89,9 +92,16 @@ namespace MMAP
             void buildTransports();
 
             // --navGrid DIR: the navigation grid of one map (onlyMap) or of every map (-1), map after map: every tile's
-            // grid to DIR/stage, then the encoder with the verify, the map index and the off-mesh report; the stage is
-            // deleted after each map
+            // grid (after the solid-model rule's survey) to DIR/stage, then the encoder with the verify, the map
+            // index and the off-mesh report; the stage is deleted after each map
             void buildNavGrid(int onlyMap);
+
+            // the solid-model rule's (ClientSolids.h) decisions for a tile, or null when the map has none
+            const CnTileSolids* solidsFor(uint32 mapID, uint32 tileX, uint32 tileY);
+            // the creature spawns of a map (--spawns), as world x, y, z
+            const std::vector<std::array<float, 3>>& spawnsFor(uint32 mapID) const;
+            // takes one tile's survey; the last one of a map joins the map and queues the map's builds
+            void addSurvey(uint32 mapID, CnSurvey&& survey);
             void pushTile(const TileInfo& tileInfo);
             void tileDone() { --m_pending; }
 
@@ -110,6 +120,9 @@ namespace MMAP
             bool shouldSkipMap(uint32 mapID);
             bool isTransportMap(uint32 mapID);
 
+            // queues the builds of a map's tiles; with the solid-model rule, a survey of every tile of the map
+            // comes first
+            void queueTiles(uint32 mapID, const std::vector<TileInfo>& builds);
             void waitForQueue();
             
 
@@ -134,7 +147,14 @@ namespace MMAP
 
             ProducerConsumerQueue<TileInfo> m_tileQueue;
 
+            bool m_solidRule;
             std::atomic<int> m_pending;  // queued or running tiles
+            std::mutex m_solidMutex;
+            std::map<uint32, std::vector<CnSurvey>> m_surveys;
+            std::map<uint32, uint32> m_surveysLeft;
+            std::map<uint32, std::vector<TileInfo>> m_deferred;
+            std::map<uint32, CnMapSolids> m_solids;
+            std::map<uint32, std::vector<std::array<float, 3>>> m_spawns;
     };
 
     struct MapSettings

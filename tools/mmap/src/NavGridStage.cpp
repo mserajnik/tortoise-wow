@@ -2,6 +2,7 @@
 #include "MapBuilder.h"
 #include "Maps/GridMapDefines.h"
 #include "ClientNav.h"
+#include "ClientSolids.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -12,6 +13,8 @@
 // --navGrid DIR: the navigation grid's build; every tile's grid goes to the grid stage DIR/stage/MMM/MMMYYXX.ngs, and
 // MapBuilder encodes each map from it
 std::string gNavGridDir;
+// --spawns FILE: the creature spawns ("map x y z" per line) whose areas the solid-model rule keeps
+std::string gSpawnsFile;
 
 // fwrite's arguments to a gzip stream
 static void gzWriteAll(gzFile f, const void* p, size_t size, size_t n)
@@ -29,9 +32,48 @@ static void gridTriNormal(const float* v0, const float* v1, const float* v2, flo
     rcVnormalize(norm);
 }
 
+// an exit of a creature's spawn area: a one-way move from cell A at height sA to cell B at height sB (ClientSolids.h)
+struct SolidExit { int cellA, cellB; float sA, sB; };
+
 namespace MMAP
 {
-    void TileBuilder::buildNavGridTile(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, float bmin[3], float bmax[3])
+    // The name of the model a triangle of the tile belongs to (the solid-model rule's log).
+    static std::string modelNameOf(const void* ctx, int src)
+    {
+        const MeshData& md = *static_cast<const MeshData*>(ctx);
+        auto it = std::upper_bound(md.modelTriStart.begin(), md.modelTriStart.end(), src);
+        if (it == md.modelTriStart.begin() || md.IsTerrainTriangle(src))
+            return "terrain";
+        return md.modelTriName[it - md.modelTriStart.begin() - 1];
+    }
+
+    void TileBuilder::surveyTile(uint32 mapID, uint32 tileX, uint32 tileY)
+    {
+        CnSurvey survey;
+        survey.tileX = tileX;
+        survey.tileY = tileY;
+
+        MeshData meshData;
+        m_terrainBuilder->loadMap(mapID, tileX, tileY, meshData);
+        TerrainBuilder::cleanVertices(meshData.solidVerts, meshData.solidTris);
+        TerrainBuilder::cleanVertices(meshData.liquidVerts, meshData.liquidTris);
+        m_terrainBuilder->loadVMap(mapID, tileX, tileY, meshData);
+        if (meshData.solidVerts.size() || meshData.liquidVerts.size())
+        {
+            G3D::Array<float> allVerts;
+            allVerts.append(meshData.liquidVerts);
+            allVerts.append(meshData.solidVerts);
+            float bmin[3], bmax[3];
+            m_mapBuilder->getTileBounds(tileX, tileY, allVerts.getCArray(), allVerts.size() / 3, bmin, bmax);
+            buildNavGridTile(mapID, tileX, tileY, meshData, bmin, bmax, &survey);
+        }
+        m_terrainBuilder->unloadVMap(mapID, tileX, tileY);
+        // every survey counts, also an empty one: the last one of the map starts the join
+        m_mapBuilder->addSurvey(mapID, std::move(survey));
+    }
+
+    void TileBuilder::buildNavGridTile(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, float bmin[3], float bmax[3],
+                                       CnSurvey* survey)
     {
         char tileString[20];
         sprintf(tileString, "[Map %03i] [%02i,%02i]: ", mapID, tileX, tileY);
@@ -86,6 +128,7 @@ namespace MMAP
 
         // One level and link grid for the whole tile with its border.
         MMAP::CnGrid cnGrid;
+        std::vector<SolidExit> solidExits;
         const auto t0 = std::chrono::steady_clock::now();
         // room below the lowest vertex for levels that rest on an edge with the foot pyramid
         config.bmin[1] -= 10 * config.ch;
@@ -127,6 +170,99 @@ namespace MMAP
         MMAP::CnStats st;
         cnGrid.build(world, cells, gx, gz, config.cs, st);
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (survey)
+        {
+            // the solid-model rule's first pass: the grid summed up for the map-wide join
+            const auto s0 = std::chrono::steady_clock::now();
+            CnSurveyParams sp;
+            sp.border = config.borderSize;
+            cnSurvey(world, cnGrid, sp, m_mapBuilder->spawnsFor(mapID), modelNameOf, &meshData, *survey);
+            printf("%s SURVEY levels %u areas %d edges %zu ring %zu spawns %zu sec %.1f (grid %.1f)\n", tileString, survey->nLevels,
+                   survey->nAreas, survey->edges.size(), survey->ring.size(), survey->spawnAt.size(),
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count(), sec);
+            return;
+        }
+        // The solid-model rule (ClientSolids.h): the class of every level's area from the map-wide join; the levels
+        // of the dropped areas leave the grid, and the areas a creature spawns in get one-way exits.
+        std::vector<uint8> solidBits;
+        {
+            const CnTileSolids* sol = m_mapBuilder->solidsFor(mapID, tileX, tileY);
+            std::vector<int> area;
+            const int na = cnGrid.areas(area);
+            if (!sol || sol->nAreas != na || sol->nLevels != (uint32)cnGrid.levels.size())
+            {
+                printf("%s SOLID no decision for this grid (levels %zu areas %d; decision levels %u areas %d)\n", tileString,
+                       cnGrid.levels.size(), na, sol ? sol->nLevels : 0, sol ? sol->nAreas : -1);
+                m_mapBuilder->m_anyError.store(true);
+            }
+            else
+            {
+                solidBits.resize(cnGrid.levels.size());
+                for (size_t k = 0; k < cnGrid.levels.size(); ++k)
+                    solidBits[k] = sol->cls[area[k]];
+                // exits: moves out of an area a creature spawns in that the play area never enters, into an area
+                // that keeps its levels, the ones into reached areas first; up to 4 per area, 3 yd apart, both cells
+                // in the tile's own cells
+                struct Cand { int area; uint32 from, to; bool reached; };
+                std::vector<Cand> cand;
+                const int b = config.borderSize, wv = cnGrid.w;
+                auto own = [&](uint32 k)
+                {
+                    int lo = 0, hi = wv * wv;
+                    while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (cnGrid.start[mid] <= k) lo = mid; else hi = mid; }
+                    const int i = lo % wv, j = lo / wv;
+                    return i >= b && j >= b && i < wv - b && j < wv - b;
+                };
+                for (const MMAP::CnGrid::OneWay& o : cnGrid.oneway)
+                    for (int dir = 0; dir < 2; ++dir)
+                    {
+                        if (!(dir ? o.g : o.f))
+                            continue;
+                        const uint32 from = dir ? o.b : o.a, to = dir ? o.a : o.b;
+                        const uint8 cf = sol->cls[area[from]], ct = sol->cls[area[to]];
+                        if (!(cf & MMAP::CS_SPAWN) || (cf & MMAP::CS_DROP) || (ct & MMAP::CS_DROP) || area[from] == area[to])
+                            continue;
+                        if (!own(from) || !own(to))
+                            continue;
+                        cand.push_back({ area[from], from, to, ct == 0 });
+                    }
+                std::stable_sort(cand.begin(), cand.end(), [](const Cand& x, const Cand& y) { return x.reached > y.reached; });
+                std::vector<uint32> cellOf;
+                cnGrid.cells(cellOf);
+                std::vector<std::pair<int, uint32>> taken;  // area, cell
+                for (const Cand& c : cand)
+                {
+                    int n = 0;
+                    bool near = false;
+                    const int ca = (int)cellOf[c.from];
+                    for (const auto& t : taken)
+                        if (t.first == c.area)
+                        {
+                            ++n;
+                            const float dx = (float)((int)t.second % wv - ca % wv), dz = (float)((int)t.second / wv - ca / wv);
+                            near = near || (dx * dx + dz * dz) * config.cs * config.cs < 9.0f;
+                        }
+                    if (n >= 4 || near)
+                        continue;
+                    taken.push_back({ c.area, (uint32)ca });
+                    solidExits.push_back({ ca, (int)cellOf[c.to], cnGrid.levels[c.from].s, cnGrid.levels[c.to].s });
+                }
+            }
+        }
+        if (!solidBits.empty())
+        {
+            std::vector<uint8> drop(cnGrid.levels.size(), 0);
+            long nd = 0;
+            for (size_t k = 0; k < drop.size(); ++k)
+                if (solidBits[k] & MMAP::CS_DROP)
+                {
+                    drop[k] = 1;
+                    ++nd;
+                }
+            if (nd)
+                cnGrid.dropLevels(drop);
+            printf("%s SOLID dropped %ld levels, %zu exits from spawn areas\n", tileString, nd, solidExits.size());
+        }
         printf("%s CLIENTNAV tris %d cells %ld hits %ld levels %ld links %ld fast %ld sweeps %ld oneway %ld sec %.1f (levels %.1f links %.1f)\n",
                tileString, (int)world.tris.size(), st.cells, st.hitTests, st.levels, st.links, st.fastLinks, st.sweeps, st.oneWay,
                sec, st.secLevels, st.secLinks);
@@ -134,7 +270,7 @@ namespace MMAP
         // The grid stage file DIR/stage/MMM/MMMYYXX.ngs, a gzip stream: header "NGS1" w border ox oz cs map x y nlevels,
         // a level count per cell (w*w bytes), per level its feet height t (float), an info byte (bits 0-3 the area,
         // NavMeshAreas, with the water classes of the navmesh; bit 4 terrain; bits 5-6 CnClass) and its four links
-        // (partner index or 0xff), then the spawn exits (count, then cellA cellB sA sB each; none so far).
+        // (partner index or 0xff), then the spawn exits (count, then cellA cellB sA sB each).
         char stageName[64];
         snprintf(stageName, sizeof(stageName), "/stage/%03u/%03u%02u%02u.ngs", mapID, mapID, tileY, tileX);
         const std::string stagePath = gNavGridDir + stageName;
@@ -209,8 +345,15 @@ namespace MMAP
                 }
             }
             gzWriteAll(df, rec.data(), 1, rec.size());
-            const int32 ne = 0;
+            const int32 ne = (int32)solidExits.size();
             gzWriteAll(df, &ne, sizeof(ne), 1);
+            for (const SolidExit& x : solidExits)
+            {
+                const int32 cc2[2] = { x.cellA, x.cellB };
+                const float ss[2] = { x.sA, x.sB };
+                gzWriteAll(df, cc2, sizeof(cc2), 1);
+                gzWriteAll(df, ss, sizeof(ss), 1);
+            }
             const int prc = gzclose(df);
             printf("%s STAGE levels %zu water %ld exits %d rc %d\n", tileString, cnGrid.levels.size(), nWater, ne, prc);
         }

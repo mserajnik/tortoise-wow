@@ -24,7 +24,7 @@ namespace MMAP
 
     struct TileInfo
     {
-        TileInfo() : m_mapId(uint32(-1)), m_tileX(), m_tileY(), m_navMeshParams(), m_curTile(0), m_tileCount(0) {}
+        TileInfo() : m_mapId(uint32(-1)), m_tileX(), m_tileY(), m_navMeshParams(), m_curTile(0), m_tileCount(0), m_survey(false) {}
 
         uint32 m_mapId;
         uint32 m_tileX;
@@ -32,6 +32,7 @@ namespace MMAP
         uint32 m_curTile;
         uint32 m_tileCount;
         dtNavMeshParams m_navMeshParams;
+        bool m_survey;  // the solid-model rule's survey of the tile's grid (ClientSolids.h), not the tile's build
     };
 
 
@@ -122,6 +123,7 @@ namespace MMAP
 
 
     class MapBuilder;
+    struct CnSurvey;
 
     class TileBuilder
     {
@@ -156,8 +158,12 @@ namespace MMAP
         void WorkerThread();
         bool shouldSkipTile(uint32 mapID, uint32 tileX, uint32 tileY);
         void buildTile(uint32 mapID, uint32 tileX, uint32 tileY, dtNavMesh* navMesh, uint32 curTile, uint32 tileCount);
-        // --navGrid: the tile's grid into the grid stage (NavGridStage.cpp)
-        void buildNavGridTile(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, float bmin[3], float bmax[3]);
+        // the solid-model rule's survey of one tile (ClientSolids.h); hands it to the map builder
+        void surveyTile(uint32 mapID, uint32 tileX, uint32 tileY);
+        // --navGrid: the tile's grid into the grid stage, or with a survey, the survey of the tile's grid
+        // (NavGridStage.cpp)
+        void buildNavGridTile(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, float bmin[3], float bmax[3],
+                              CnSurvey* survey = nullptr);
 
         // move map building
         void buildMoveMapTile(uint32 mapID,

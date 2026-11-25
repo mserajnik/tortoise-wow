@@ -236,6 +236,13 @@ namespace MMAP
 
             if (m_mapBuilder->m_tileQueue.WaitAndPop(tileInfo))
             {
+                if (tileInfo.m_survey)
+                {
+                    surveyTile(tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY);
+                    m_mapBuilder->tileDone();
+                    continue;
+                }
+
                 dtNavMesh* navMesh = dtAllocNavMesh();
                 if (!navMesh->init(&tileInfo.m_navMeshParams))
                 {

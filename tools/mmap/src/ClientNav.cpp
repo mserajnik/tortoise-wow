@@ -288,6 +288,54 @@ namespace MMAP
         }
     }
 
+    int CnWorld::rayFirst(const float* o, const float* d, float maxLen, float& tBest, bool skipTerrain) const
+    {
+        const float e[3] = { o[0] + d[0] * maxLen, o[1] + d[1] * maxLen, o[2] + d[2] * maxLen };
+        static thread_local std::vector<int> cand;
+        query(std::min(o[0], e[0]), std::min(o[2], e[2]), std::max(o[0], e[0]), std::max(o[2], e[2]), cand);
+        int best = -1;
+        tBest = maxLen;
+        for (int i : cand)
+        {
+            const CnTri& T = tris[i];
+            if (skipTerrain && (T.flags & CN_TERRAIN))
+                continue;
+            // Moeller and Trumbore, in double precision for the determinant and the barycentric weights
+            const float* a = &T.v[0];
+            const float e1[3] = { T.v[3] - a[0], T.v[4] - a[1], T.v[5] - a[2] };
+            const float e2[3] = { T.v[6] - a[0], T.v[7] - a[1], T.v[8] - a[2] };
+            const float p[3] = { d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0] };
+            const double det = (double)e1[0] * p[0] + (double)e1[1] * p[1] + (double)e1[2] * p[2];
+            if (std::fabs(det) < 1e-12)
+                continue;
+            const double inv = 1.0 / det;
+            const float sv[3] = { o[0] - a[0], o[1] - a[1], o[2] - a[2] };
+            const double u = ((double)sv[0] * p[0] + (double)sv[1] * p[1] + (double)sv[2] * p[2]) * inv;
+            if (u < 0 || u > 1)
+                continue;
+            const float q[3] = { sv[1] * e1[2] - sv[2] * e1[1], sv[2] * e1[0] - sv[0] * e1[2], sv[0] * e1[1] - sv[1] * e1[0] };
+            const double v = ((double)d[0] * q[0] + (double)d[1] * q[1] + (double)d[2] * q[2]) * inv;
+            if (v < 0 || u + v > 1)
+                continue;
+            const double t = ((double)e2[0] * q[0] + (double)e2[1] * q[1] + (double)e2[2] * q[2]) * inv;
+            if (t > 1e-4 && t < tBest)
+            {
+                tBest = (float)t;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    bool CnWorld::underBack(float x, float y, float z, float maxLen, int& tri) const
+    {
+        static const float up[3] = { 0, 1, 0 };
+        const float o[3] = { x, y, z };
+        float t;
+        tri = rayFirst(o, up, maxLen, t, true);
+        return tri >= 0 && tris[tri].n[1] > 0;
+    }
+
     void CnWorld::levelsAt(float x, float z, const std::vector<CnHit>& hits, std::vector<CnLevel>& out) const
     {
         out.clear();
@@ -485,6 +533,7 @@ namespace MMAP
         }
         start.assign((size_t)w * w + 1, 0);
         levels.clear();
+        oneway.clear();
         std::vector<std::vector<CnHit>> prevHits(w), curHits(w);
         std::vector<CnLevel> tmp;
         struct Pair { float d; int a, b; };
@@ -519,7 +568,10 @@ namespace MMAP
                         const bool g = world.move(bxp, bzp, hb, B, axp, azp, ha, A);
                         ok = f && g;
                         if (f != g)
+                        {
                             ++st.oneWay;
+                            oneway.push_back({ sa + i, sb + j, (uint8_t)f, (uint8_t)g });
+                        }
                     }
                     if (ok)
                         pairs.push_back({ std::fabs(A.t - B.t), (int)i, (int)j });
@@ -577,5 +629,112 @@ namespace MMAP
             std::swap(prevHits, curHits);
         }
         st.levels = (long)levels.size();
+    }
+
+    int CnGrid::areas(std::vector<int>& area) const
+    {
+        const size_t n = levels.size();
+        std::vector<int> par(n);
+        for (size_t k = 0; k < n; ++k)
+            par[k] = (int)k;
+        auto find = [&](int a)
+        {
+            while (par[a] != a)
+            {
+                par[a] = par[par[a]];
+                a = par[a];
+            }
+            return a;
+        };
+        // every link is stored at both ends, so the directions +x (2) and +z (1) see each link once
+        for (int j = 0; j < w; ++j)
+            for (int i = 0; i < w; ++i)
+            {
+                const int c = i + j * w;
+                for (uint32_t k = start[c]; k < start[c + 1]; ++k)
+                {
+                    const CnLevel& L = levels[k];
+                    if (L.con[2] != 0xff && i + 1 < w)
+                    {
+                        const int a = find((int)k), b = find((int)(start[c + 1] + L.con[2]));
+                        if (a != b)
+                            par[std::max(a, b)] = std::min(a, b);
+                    }
+                    if (L.con[1] != 0xff && j + 1 < w)
+                    {
+                        const int a = find((int)k), b = find((int)(start[c + w] + L.con[1]));
+                        if (a != b)
+                            par[std::max(a, b)] = std::min(a, b);
+                    }
+                }
+            }
+        // the root of every set is its first level, so numbering the roots in level order is deterministic
+        area.assign(n, -1);
+        int count = 0;
+        for (size_t k = 0; k < n; ++k)
+        {
+            const int r = find((int)k);
+            if (r == (int)k)
+                area[k] = count++;
+            else
+                area[k] = area[r];
+        }
+        return count;
+    }
+
+    void CnGrid::cells(std::vector<uint32_t>& cellOf) const
+    {
+        cellOf.assign(levels.size(), 0);
+        for (int c = 0; c < w * w; ++c)
+            for (uint32_t k = start[c]; k < start[c + 1]; ++k)
+                cellOf[k] = (uint32_t)c;
+    }
+
+    void CnGrid::dropLevels(const std::vector<uint8_t>& drop)
+    {
+        std::vector<uint32_t> newIdx(levels.size(), UINT32_MAX);
+        std::vector<uint8_t> newSlot(levels.size(), 0xff);
+        std::vector<uint32_t> ns(start.size(), 0);
+        uint32_t m = 0;
+        for (int c = 0; c < w * w; ++c)
+        {
+            ns[c] = m;
+            uint8_t slot = 0;
+            for (uint32_t k = start[c]; k < start[c + 1]; ++k)
+                if (!drop[k])
+                {
+                    newIdx[k] = m++;
+                    newSlot[k] = slot++;
+                }
+        }
+        ns[w * w] = m;
+        static const int DX[4] = { -1, 0, 1, 0 }, DZ[4] = { 0, 1, 0, -1 };
+        std::vector<CnLevel> out;
+        out.reserve(m);
+        for (int c = 0; c < w * w; ++c)
+        {
+            const int i = c % w, j = c / w;
+            for (uint32_t k = start[c]; k < start[c + 1]; ++k)
+            {
+                if (drop[k])
+                    continue;
+                CnLevel L = levels[k];
+                for (int d = 0; d < 4; ++d)
+                {
+                    if (L.con[d] == 0xff)
+                        continue;
+                    const uint32_t mk = start[(i + DX[d]) + (j + DZ[d]) * w] + L.con[d];
+                    L.con[d] = drop[mk] ? 0xff : newSlot[mk];
+                }
+                out.push_back(L);
+            }
+        }
+        std::vector<OneWay> ow;
+        for (const OneWay& o : oneway)
+            if (!drop[o.a] && !drop[o.b])
+                ow.push_back({ newIdx[o.a], newIdx[o.b], o.f, o.g });
+        levels.swap(out);
+        start.swap(ns);
+        oneway.swap(ow);
     }
 }

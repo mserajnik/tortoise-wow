@@ -34,6 +34,7 @@ using namespace VMAP;
 
 extern std::string gMapSettingsFilename;
 extern std::string gNavGridDir;
+extern std::string gSpawnsFile;
 
 namespace MMAP
 {
@@ -42,13 +43,35 @@ namespace MMAP
     MapBuilder::MapBuilder(bool skipLiquid, bool skipContinents, bool skipJunkMaps, bool skipBattlegrounds, bool debugOutput, bool bigBaseUnit, bool quick, const char* offMeshFilePath) :
         m_terrainBuilder(nullptr), m_debugOutput(debugOutput), m_offMeshFilePath(offMeshFilePath), m_skipContinents(skipContinents), m_skipJunkMaps(skipJunkMaps),
         m_skipBattlegrounds(skipBattlegrounds), m_quick(quick), m_bigBaseUnit(bigBaseUnit), m_rcContext(nullptr), m_cancel(false), m_anyError(false),
-        m_pending(0)
+        m_solidRule(!gNavGridDir.empty()), m_pending(0)
     {
         m_terrainBuilder = new TerrainBuilder(skipLiquid, quick);
 
         m_rcContext = new rcContext(false);
 
         discoverTiles();
+
+        // the creature spawns, "map x y z" per line: the solid-model rule keeps the areas they stand in
+        if (m_solidRule)
+        {
+            const char* e = gSpawnsFile.c_str();
+            FILE* f = *e ? fopen(e, "r") : nullptr;
+            if (f)
+            {
+                int m;
+                float x, y, z;
+                long n = 0;
+                while (fscanf(f, "%d %f %f %f", &m, &x, &y, &z) == 4)
+                {
+                    m_spawns[m].push_back({ x, y, z });
+                    ++n;
+                }
+                fclose(f);
+                printf("Solid-model rule: %ld creature spawns from %s\n", n, e);
+            }
+            else
+                printf("Solid-model rule: no creature spawns (--spawns), so no area is kept for a spawn\n");
+        }
     }
 
     /**************************************************************************/
@@ -168,7 +191,7 @@ namespace MMAP
 		waitForQueue();
 	}
 
-    // Waits until no tile is queued or running.
+    // Waits until no tile is queued or running: a survey can queue the builds of its map.
     void MapBuilder::waitForQueue()
     {
         while (!m_tileQueue.Empty() || m_pending.load() > 0)
@@ -181,6 +204,101 @@ namespace MMAP
     {
         ++m_pending;
         m_tileQueue.Push(tileInfo);
+    }
+
+    const std::vector<std::array<float, 3>>& MapBuilder::spawnsFor(uint32 mapID) const
+    {
+        static const std::vector<std::array<float, 3>> none;
+        auto it = m_spawns.find(mapID);
+        return it == m_spawns.end() ? none : it->second;
+    }
+
+    const CnTileSolids* MapBuilder::solidsFor(uint32 mapID, uint32 tileX, uint32 tileY)
+    {
+        std::lock_guard<std::mutex> lock(m_solidMutex);
+        auto m = m_solids.find(mapID);
+        if (m == m_solids.end())
+            return nullptr;
+        auto t = m->second.find(cnTileKey(tileX, tileY));
+        return t == m->second.end() ? nullptr : &t->second;
+    }
+
+    void MapBuilder::queueTiles(uint32 mapID, const std::vector<TileInfo>& builds)
+    {
+        if (!m_solidRule)
+        {
+            for (const TileInfo& b : builds)
+                pushTile(b);
+            return;
+        }
+        std::set<uint32>* tiles = getTileList(mapID);
+        std::vector<TileInfo> surveys;
+        for (uint32 packed : *tiles)
+        {
+            TileInfo t;
+            t.m_mapId = mapID;
+            StaticMapTree::unpackTileID(packed, t.m_tileX, t.m_tileY);
+            t.m_survey = true;
+            surveys.push_back(t);
+        }
+        for (const TileInfo& b : builds)
+        {
+            bool known = false;
+            for (const TileInfo& t : surveys)
+                known = known || (t.m_tileX == b.m_tileX && t.m_tileY == b.m_tileY);
+            if (!known)
+            {
+                TileInfo t = b;
+                t.m_survey = true;
+                surveys.push_back(t);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_solidMutex);
+            m_deferred[mapID] = builds;
+            m_surveysLeft[mapID] = uint32(surveys.size());
+        }
+        printf("[Map %03u] Solid-model rule: surveying %zu tiles\n", mapID, surveys.size());
+        for (const TileInfo& t : surveys)
+            pushTile(t);
+    }
+
+    void MapBuilder::addSurvey(uint32 mapID, CnSurvey&& survey)
+    {
+        std::vector<CnSurvey> done;
+        {
+            std::lock_guard<std::mutex> lock(m_solidMutex);
+            m_surveys[mapID].push_back(std::move(survey));
+            if (--m_surveysLeft[mapID] != 0)
+                return;
+            done.swap(m_surveys[mapID]);
+            m_surveys.erase(mapID);
+        }
+        // the decisions and the log: solids/MMM.txt
+#ifndef WIN32
+        mkdir("solids", 0777);
+#else
+        _mkdir("solids");
+#endif
+        char fileName[64];
+        snprintf(fileName, sizeof(fileName), "solids/%03u.txt", mapID);
+        FILE* f = fopen(fileName, "w");
+        const float cs = m_bigBaseUnit ? 0.533333f : 0.2666666f;
+        const float seed = 200.0f;
+        CnMapSolids ms;
+        cnJoinSolids(mapID, done, cs * cs, seed, f, ms);
+        if (f)
+            fclose(f);
+        else
+            printf("[Map %03u] Solid-model rule: cannot write %s\n", mapID, fileName);
+        std::vector<TileInfo> builds;
+        {
+            std::lock_guard<std::mutex> lock(m_solidMutex);
+            m_solids[mapID] = std::move(ms);
+            builds.swap(m_deferred[mapID]);
+        }
+        for (const TileInfo& b : builds)
+            pushTile(b);
     }
 
 	void MapBuilder::ShutdownAsyncBuilders()
@@ -335,6 +453,7 @@ namespace MMAP
         printf("[Map %03i] We have %u tiles.                          \n", mapID, uint32(tiles->size()));
 
         uint32 currentTile = 0;
+        std::vector<TileInfo> builds;
         for (std::set<uint32>::iterator it = tiles->begin(); it != tiles->end(); ++it)
         {
             currentTile++;
@@ -351,8 +470,9 @@ namespace MMAP
             tileInfo.m_curTile = currentTile;
             tileInfo.m_tileCount = uint32(tiles->size());
             memcpy(&tileInfo.m_navMeshParams, navMesh->getParams(), sizeof(dtNavMeshParams));
-            pushTile(tileInfo);
+            builds.push_back(tileInfo);
         }
+        queueTiles(mapID, builds);
 
         dtFreeNavMesh(navMesh);
 

@@ -46,6 +46,7 @@ include_directories(
 
 set(SOURCES
     ./src/ClientNav.cpp
+    ./src/ClientSolids.cpp
     ./src/IntermediateValues.cpp
     ./src/generator.cpp
     ./src/MapBuilder.cpp

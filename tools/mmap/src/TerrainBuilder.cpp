@@ -684,6 +684,12 @@ namespace MMAP
 
                 int offset = meshData.solidVerts.size() / 3;
 
+                // the model names of the solid-model rule's log (--navGrid only)
+                if (!gNavGridDir.empty())
+                {
+                    meshData.modelTriStart.push_back(meshData.solidTris.size() / 3);
+                    meshData.modelTriName.push_back(instance.name + " #" + std::to_string(instance.ID));
+                }
                 copyVertices(transformedVertices, meshData.solidVerts); // (x, y, z) -> (y, z, x)
                 copyIndices(tempTriangles, meshData.solidTris, offset, isM2);
 
