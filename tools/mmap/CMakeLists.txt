@@ -30,6 +30,7 @@ include_directories(
     ../../src/game/Protocol
     ../../src/game/vmap
     ../../src/game/Maps
+    ../../src/game/Maps/NavGrid
     ../../src/game/Commands
     ../../dep/include/g3dlite
     ../../src/framework
@@ -44,9 +45,13 @@ include_directories(
 )
 
 set(SOURCES
+    ./src/ClientNav.cpp
     ./src/IntermediateValues.cpp
     ./src/generator.cpp
     ./src/MapBuilder.cpp
+    ./src/NavGridEncoder.cpp
+    ./src/NavGridReport.cpp
+    ./src/NavGridStage.cpp
     ./src/TerrainBuilder.cpp
     ./src/VMapExtensions.cpp
     ./src/TileBuilder.cpp

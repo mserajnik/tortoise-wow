@@ -1,0 +1,581 @@
+#include "ClientNav.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+
+namespace MMAP
+{
+    namespace
+    {
+        // A point of the footprint frame: u along the centre segment, y up, p across.
+        struct P3 { float u, y, p; };
+
+        int clipPoly(const P3* in, int n, P3* out, float a, float b, float c)
+        {
+            // keeps a*u + b*p + c >= 0
+            int m = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                const P3& P = in[i];
+                const P3& Q = in[(i + 1) % n];
+                const float fp = a * P.u + b * P.p + c;
+                const float fq = a * Q.u + b * Q.p + c;
+                if (fp >= 0)
+                    out[m++] = P;
+                if ((fp >= 0) != (fq >= 0))
+                {
+                    const float t = fp / (fp - fq);
+                    out[m++] = { P.u + (Q.u - P.u) * t, P.y + (Q.y - P.y) * t, P.p + (Q.p - P.p) * t };
+                }
+            }
+            return m;
+        }
+
+        inline double nowSec()
+        {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+    }
+
+    void CnWorld::build(const float* verts, const int* triIdx, int ntris, const uint8_t* flags, const uint8_t* cls,
+                        float minx, float minz, float maxx, float maxz)
+    {
+        tris.clear();
+        tris.reserve(ntris);
+        for (int i = 0; i < ntris; ++i)
+        {
+            const int* t = &triIdx[i * 3];
+            if (t[0] == t[1] && t[1] == t[2])
+                continue;  // removed triangle
+            CnTri tr;
+            for (int k = 0; k < 3; ++k)
+                for (int c = 0; c < 3; ++c)
+                    tr.v[k * 3 + c] = verts[t[k] * 3 + c];
+            const float e0[3] = { tr.v[3] - tr.v[0], tr.v[4] - tr.v[1], tr.v[5] - tr.v[2] };
+            const float e1[3] = { tr.v[6] - tr.v[0], tr.v[7] - tr.v[1], tr.v[8] - tr.v[2] };
+            float n[3] = { e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0] };
+            const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (!(len > 1e-9f))
+                continue;  // degenerate
+            for (int c = 0; c < 3; ++c)
+            {
+                tr.n[c] = n[c] / len;
+                tr.bmin[c] = std::min(tr.v[c], std::min(tr.v[3 + c], tr.v[6 + c]));
+                tr.bmax[c] = std::max(tr.v[c], std::max(tr.v[3 + c], tr.v[6 + c]));
+            }
+            if (tr.bmax[0] < minx || tr.bmin[0] > maxx || tr.bmax[2] < minz || tr.bmin[2] > maxz)
+                continue;
+            tr.flags = flags[i];
+            tr.cls = cls[i];
+            tr.src = i;
+            tris.push_back(tr);
+        }
+
+        m_gminx = minx;
+        m_gminz = minz;
+        m_gw = std::max(1, (int)std::ceil((maxx - minx) / m_bucket));
+        m_gh = std::max(1, (int)std::ceil((maxz - minz) / m_bucket));
+        std::vector<int> count(m_gw * m_gh + 1, 0);
+        auto range = [&](const CnTri& t, int& x0, int& x1, int& z0, int& z1)
+        {
+            x0 = std::max(0, (int)std::floor((t.bmin[0] - m_gminx) / m_bucket));
+            x1 = std::min(m_gw - 1, (int)std::floor((t.bmax[0] - m_gminx) / m_bucket));
+            z0 = std::max(0, (int)std::floor((t.bmin[2] - m_gminz) / m_bucket));
+            z1 = std::min(m_gh - 1, (int)std::floor((t.bmax[2] - m_gminz) / m_bucket));
+        };
+        for (const CnTri& t : tris)
+        {
+            int x0, x1, z0, z1;
+            range(t, x0, x1, z0, z1);
+            for (int z = z0; z <= z1; ++z)
+                for (int x = x0; x <= x1; ++x)
+                    ++count[x + z * m_gw];
+        }
+        m_start.assign(m_gw * m_gh + 1, 0);
+        for (int i = 0; i < m_gw * m_gh; ++i)
+            m_start[i + 1] = m_start[i] + count[i];
+        m_items.assign(m_start.back(), 0);
+        std::vector<int> fill(m_start.begin(), m_start.end() - 1);
+        for (int i = 0; i < (int)tris.size(); ++i)
+        {
+            int x0, x1, z0, z1;
+            range(tris[i], x0, x1, z0, z1);
+            for (int z = z0; z <= z1; ++z)
+                for (int x = x0; x <= x1; ++x)
+                    m_items[fill[x + z * m_gw]++] = i;
+        }
+        m_stamp.assign(tris.size(), 0);
+        m_stampId = 0;
+    }
+
+    void CnWorld::query(float minx, float minz, float maxx, float maxz, std::vector<int>& out) const
+    {
+        out.clear();
+        if (++m_stampId == 0)
+        {
+            std::fill(m_stamp.begin(), m_stamp.end(), 0);
+            m_stampId = 1;
+        }
+        const int x0 = std::max(0, (int)std::floor((minx - m_gminx) / m_bucket));
+        const int x1 = std::min(m_gw - 1, (int)std::floor((maxx - m_gminx) / m_bucket));
+        const int z0 = std::max(0, (int)std::floor((minz - m_gminz) / m_bucket));
+        const int z1 = std::min(m_gh - 1, (int)std::floor((maxz - m_gminz) / m_bucket));
+        for (int z = z0; z <= z1; ++z)
+            for (int x = x0; x <= x1; ++x)
+                for (int k = m_start[x + z * m_gw], e = m_start[x + z * m_gw + 1]; k < e; ++k)
+                {
+                    const int i = m_items[k];
+                    if (m_stamp[i] == m_stampId)
+                        continue;
+                    m_stamp[i] = m_stampId;
+                    const CnTri& t = tris[i];
+                    if (t.bmax[0] < minx || t.bmin[0] > maxx || t.bmax[2] < minz || t.bmin[2] > maxz)
+                        continue;
+                    out.push_back(i);
+                }
+        std::sort(out.begin(), out.end());  // deterministic order
+    }
+
+    bool CnWorld::footprint(const CnTri& t, float ax, float az, float bx, float bz, float r,
+                            float& lo, float& hi, float& s, bool* edge) const
+    {
+        // Frame: u along the segment (x unless the segment runs along z), p across, origin at the
+        // segment's lower end.
+        const bool alongZ = (ax == bx) && (az != bz);
+        float a0x = ax, a0z = az, L;
+        if (alongZ)
+        {
+            if (bz < az) { a0z = bz; }
+            L = std::fabs(bz - az);
+        }
+        else
+        {
+            if (bx < ax) { a0x = bx; }
+            L = std::fabs(bx - ax);
+        }
+        P3 poly[16], tmp[16];
+        for (int k = 0; k < 3; ++k)
+        {
+            const float* v = &t.v[k * 3];
+            if (alongZ)
+                poly[k] = { v[2] - a0z, v[1], v[0] - a0x };
+            else
+                poly[k] = { v[0] - a0x, v[1], v[2] - a0z };
+        }
+        P3 tri[3] = { poly[0], poly[1], poly[2] };
+        int n = 3;
+        n = clipPoly(poly, n, tmp, 1, 0, r);       // u >= -r
+        if (n < 1) return false;
+        n = clipPoly(tmp, n, poly, -1, 0, L + r);  // u <= L + r
+        if (n < 1) return false;
+        n = clipPoly(poly, n, tmp, 0, 1, r);       // p >= -r
+        if (n < 1) return false;
+        n = clipPoly(tmp, n, poly, 0, -1, r);      // p <= r
+        if (n < 1) return false;
+
+        const float cone = cfg.cone;
+        auto dist = [L](float u, float p)
+        {
+            float du = std::max(std::max(-u, u - L), 0.0f);
+            return std::max(du, std::fabs(p));
+        };
+        float best = -1e30f, bestY = 0, bestU = 0, bestP = 0, minY = 1e30f;
+        auto consider = [&](float u, float y, float p)
+        {
+            const float val = y - cone * dist(u, p);
+            if (val > best) { best = val; bestY = y; bestU = u; bestP = p; }
+        };
+        for (int i = 0; i < n; ++i)
+        {
+            consider(poly[i].u, poly[i].y, poly[i].p);
+            minY = std::min(minY, poly[i].y);
+        }
+        // the creases of the distance function: u = 0, u = L, p = 0 and the diagonals at both ends
+        const float planes[7][3] = {
+            { 1, 0, 0 }, { 0, 1, 0 }, { 1, -1, 0 }, { 1, 1, 0 },
+            { 1, 0, -L }, { 1, -1, -L }, { 1, 1, -L },
+        };
+        const int nplanes = L > 0 ? 7 : 4;
+        for (int i = 0; i < n; ++i)
+        {
+            const P3& A = poly[i];
+            const P3& B = poly[(i + 1) % n];
+            for (int k = 0; k < nplanes; ++k)
+            {
+                const float fa = planes[k][0] * A.u + planes[k][1] * A.p + planes[k][2];
+                const float fb = planes[k][0] * B.u + planes[k][1] * B.p + planes[k][2];
+                if ((fa < 0 && fb > 0) || (fa > 0 && fb < 0))
+                {
+                    const float q = fa / (fa - fb);
+                    consider(A.u + (B.u - A.u) * q, A.y + (B.y - A.y) * q, A.p + (B.p - A.p) * q);
+                }
+            }
+        }
+        // the vertical crease lines at both ends of the segment, where they cross the triangle
+        const float d1u = tri[1].u - tri[0].u, d1p = tri[1].p - tri[0].p;
+        const float d2u = tri[2].u - tri[0].u, d2p = tri[2].p - tri[0].p;
+        const float det = d1u * d2p - d2u * d1p;
+        if (std::fabs(det) > 1e-9f)
+        {
+            for (int e = 0; e < (L > 0 ? 2 : 1); ++e)
+            {
+                const float pu = e ? L : 0.0f, pp = 0.0f;
+                const float qu = pu - tri[0].u, qp = pp - tri[0].p;
+                const float b1 = (qu * d2p - d2u * qp) / det;
+                const float b2 = (d1u * qp - qu * d1p) / det;
+                if (b1 >= -1e-6f && b2 >= -1e-6f && b1 + b2 <= 1 + 1e-6f)
+                    consider(pu, tri[0].y + b1 * (tri[1].y - tri[0].y) + b2 * (tri[2].y - tri[0].y), pp);
+            }
+        }
+        lo = minY - cfg.height;
+        hi = best;
+        s = bestY;
+        if (edge)
+        {
+            // is the contact point on one of the triangle's edges?
+            *edge = false;
+            for (int k = 0; k < 3 && !*edge; ++k)
+            {
+                const P3& A = tri[k];
+                const P3& B = tri[(k + 1) % 3];
+                const float e[3] = { B.u - A.u, B.y - A.y, B.p - A.p };
+                const float q[3] = { bestU - A.u, bestY - A.y, bestP - A.p };
+                const float ee = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+                float w = ee > 0 ? (q[0] * e[0] + q[1] * e[1] + q[2] * e[2]) / ee : 0;
+                w = std::min(1.0f, std::max(0.0f, w));
+                const float d[3] = { q[0] - e[0] * w, q[1] - e[1] * w, q[2] - e[2] * w };
+                if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1e-6f)
+                    *edge = true;
+            }
+        }
+        return true;
+    }
+
+    bool CnWorld::heightAt(const CnTri& t, float x, float z, float& y) const
+    {
+        const float* a = &t.v[0];
+        const float* b = &t.v[3];
+        const float* c = &t.v[6];
+        const float d1x = b[0] - a[0], d1z = b[2] - a[2], d2x = c[0] - a[0], d2z = c[2] - a[2];
+        const float det = d1x * d2z - d2x * d1z;
+        if (std::fabs(det) < 1e-9f)
+            return false;
+        const float qx = x - a[0], qz = z - a[2];
+        const float u = (qx * d2z - d2x * qz) / det;
+        const float v = (d1x * qz - qx * d1z) / det;
+        if (u < -1e-5f || v < -1e-5f || u + v > 1 + 1e-5f)
+            return false;
+        y = a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1]);
+        return true;
+    }
+
+    void CnWorld::hitsAt(float x, float z, std::vector<CnHit>& out) const
+    {
+        out.clear();
+        const float r = cfg.radius - cfg.contact;
+        static thread_local std::vector<int> cand;
+        query(x - r, z - r, x + r, z + r, cand);
+        for (int i : cand)
+        {
+            CnHit h;
+            if (footprint(tris[i], x, z, x, z, r, h.lo, h.hi, h.s, &h.edge))
+            {
+                h.tri = i;
+                out.push_back(h);
+            }
+        }
+    }
+
+    void CnWorld::levelsAt(float x, float z, const std::vector<CnHit>& hits, std::vector<CnLevel>& out) const
+    {
+        out.clear();
+        const float tol = cfg.contact;
+        static thread_local std::vector<float> cand;
+        cand.clear();
+        // The terrain is one surface per column: the body rests on it only at its top (the
+        // one-sided terrain would let a body stand inside a hill, where nothing gets).
+        float terrainTop = -1e30f;
+        for (const CnHit& h : hits)
+            if (tris[h.tri].flags & CN_TERRAIN)
+                terrainTop = std::max(terrainTop, h.hi);
+        for (const CnHit& h : hits)
+        {
+            const CnTri& t = tris[h.tri];
+            if (!(t.flags & CN_SUPPORT) || !(t.n[1] > 1e-5f) || t.cls == CN_NONE)
+                continue;
+            if ((t.flags & CN_TERRAIN) && h.hi < terrainTop - tol)
+                continue;
+            cand.push_back(h.hi);
+        }
+        std::sort(cand.begin(), cand.end(), [](float a, float b) { return a > b; });
+        const float minGap = 0.12f;
+        for (float lv : cand)
+        {
+            if (!out.empty() && out.back().t - lv < minGap)
+                continue;
+            bool blocked = false;
+            const float cy = lv + cfg.height * 0.5f;
+            for (const CnHit& h : hits)
+            {
+                if (!(h.lo + tol < lv && lv < h.hi - tol))
+                    continue;
+                const CnTri& t = tris[h.tri];
+                // A wall blocks a body whose centre lies in front of it (one-sided, as the client); a
+                // floor or ceiling through the body blocks from either side, so that no level lies
+                // inside a model or under a floor within the body's height.
+                const float d = t.n[0] * (x - t.v[0]) + t.n[1] * (cy - t.v[1]) + t.n[2] * (z - t.v[2]);
+                if (d > 0 || std::fabs(t.n[1]) >= cfg.flatFace)
+                {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (blocked)
+                continue;
+            CnLevel L;
+            L.t = lv;
+            L.s = -1e30f;
+            L.cls = CN_NONE;
+            L.terrain = 0;
+            for (const CnHit& h : hits)
+            {
+                const CnTri& t = tris[h.tri];
+                if (!(t.flags & CN_SUPPORT) || !(t.n[1] > 1e-5f) || t.cls == CN_NONE)
+                    continue;
+                if (std::fabs(h.hi - lv) > cfg.supportTol)
+                    continue;
+                const float sm = h.edge ? std::max(h.s, lv) : lv;
+                if (t.cls > L.cls || (t.cls == L.cls && sm > L.s))
+                {
+                    L.cls = t.cls;
+                    L.s = sm;
+                    L.terrain = (t.flags & CN_TERRAIN) ? 1 : 0;
+                }
+            }
+            if (L.cls == CN_NONE)
+                continue;
+            // A body resting on an edge with its foot pyramid hangs over whatever lies under its feet.
+            // Keep such a level only where a face lies within a step under the feet (the edge zone of a
+            // step); over a drop the body slides off.
+            if (L.s > lv + tol)
+            {
+                float below = -1e30f;
+                for (const CnHit& h : hits)
+                {
+                    const CnTri& t = tris[h.tri];
+                    if (!(t.n[1] > 1e-5f))
+                        continue;
+                    float y;
+                    if (heightAt(t, x, z, y) && y <= lv + tol)
+                        below = std::max(below, y);
+                }
+                if (lv - below > cfg.stepOther)
+                    continue;
+            }
+            std::memset(L.con, 0xff, sizeof(L.con));
+            out.push_back(L);
+        }
+    }
+
+    bool CnWorld::move(float cx, float cz, const std::vector<CnHit>& hc, const CnLevel& a,
+                       float nx, float nz, const std::vector<CnHit>& hn, const CnLevel& b) const
+    {
+        const float liftMax = cfg.stepLift;
+        const float tol = cfg.contact;
+        const float dx = nx - cx, dz = nz - cz;
+        const float dl = std::sqrt(dx * dx + dz * dz);
+        const float dir[2] = { dx / dl, dz / dl };
+        const float r = cfg.radius - cfg.contact;
+        // the horizontal sweep at feet height y: the first face met from the front, or -1
+        auto sweepAt = [&](float y) -> int
+        {
+            auto sweepBlocks = [&](const CnHit* startHit, int tri) -> bool
+            {
+                const CnTri& t = tris[tri];
+                if (!(t.n[0] * dir[0] + t.n[2] * dir[1] < -1e-5f))
+                    return false;
+                if (startHit && startHit->lo + tol < y && y < startHit->hi - tol)
+                    return false;  // already overlapping at the start
+                float lo, hi, s;
+                if (!footprint(t, cx, cz, nx, nz, r, lo, hi, s))
+                    return false;
+                return lo + tol < y && y < hi - tol;
+            };
+            for (const CnHit& h : hc)
+                if (sweepBlocks(&h, h.tri))
+                    return h.tri;
+            for (const CnHit& h : hn)
+            {
+                bool inC = false;
+                for (const CnHit& g : hc)
+                    if (g.tri == h.tri) { inC = true; break; }
+                if (!inC && sweepBlocks(nullptr, h.tri))
+                    return h.tri;
+            }
+            return -1;
+        };
+        // the settle at the end from feet height y down to b: the first face that looks up above b, or -1
+        auto settleFrom = [&](float y) -> int
+        {
+            for (const CnHit& h : hn)
+            {
+                const CnTri& t = tris[h.tri];
+                if (!(t.n[1] > 1e-5f))
+                    continue;
+                if (h.lo + tol < y && h.hi - tol > b.t && !(h.lo + tol < y && y < h.hi - tol))
+                    return h.tri;
+            }
+            return -1;
+        };
+        const float ymax = std::max(a.t, b.t) + cfg.lift;
+        // lift at the start: blocked by faces whose front looks down
+        for (const CnHit& h : hc)
+        {
+            const CnTri& t = tris[h.tri];
+            if (!(t.n[1] < -1e-5f))
+                continue;
+            if (h.lo + tol < ymax && h.hi - tol > a.t && !(h.lo + tol < a.t && a.t < h.hi - tol))
+                return false;
+        }
+        // horizontal sweep at ymax
+        if (sweepAt(ymax) >= 0)
+        {
+            if (!(liftMax > 0))
+                return false;
+            // The client's step. A face that stops the walk makes the client lift the body by up to its
+            // step and sweep on at that height (benilla-re's climb.md), so a body clears a log or a lip whose
+            // crest inside the swept footprint lies higher than both cell levels. The lift stops at the first
+            // face above that looks down; the step is the pair's riser limit, at most cfg.stepLift.
+            float yl = a.t + std::min(liftMax, stepLimit(a, b));
+            for (const CnHit& h : hc)
+            {
+                const CnTri& t = tris[h.tri];
+                if (!(t.n[1] < -1e-5f))
+                    continue;
+                if (h.lo + tol < a.t && a.t < h.hi - tol)
+                    continue;  // already overlapping at the start
+                if (h.hi - tol > a.t && h.lo - tol < yl)
+                    yl = h.lo - tol;
+            }
+            if (yl <= ymax)
+                return false;
+            if (sweepAt(yl) >= 0)
+                return false;
+            return settleFrom(yl) < 0;
+        }
+        // settle at the end: blocked by faces whose front looks up, above the target level
+        return settleFrom(ymax) < 0;
+    }
+
+    void CnGrid::build(const CnWorld& world, int cells, float originX, float originZ, float cellSize, CnStats& st)
+    {
+        w = cells;
+        ox = originX;
+        oz = originZ;
+        cs = cellSize;
+        // the world's lattice (GRID_SIZE / 2000 yd a cell) when the cell size is its float value
+        csd = 0;
+        if (std::fabs(cellSize - 533.33333333333 / 2000.0) < 1e-6)
+        {
+            csd = 533.33333333333 / 2000.0;
+            ix0 = std::llround(originX / csd);
+            iz0 = std::llround(originZ / csd);
+        }
+        start.assign((size_t)w * w + 1, 0);
+        levels.clear();
+        std::vector<std::vector<CnHit>> prevHits(w), curHits(w);
+        std::vector<CnLevel> tmp;
+        struct Pair { float d; int a, b; };
+        std::vector<Pair> pairs;
+
+        auto link = [&](int cellA, float axp, float azp, const std::vector<CnHit>& ha,
+                        int cellB, float bxp, float bzp, const std::vector<CnHit>& hb, int dirAB)
+        {
+            const uint32_t sa = start[cellA], na = start[cellA + 1] - sa;
+            const uint32_t sb = start[cellB], nb = start[cellB + 1] - sb;
+            if (!na || !nb)
+                return;
+            pairs.clear();
+            const bool fast = world.allTerrain(ha) && world.allTerrain(hb);
+            for (uint32_t i = 0; i < na; ++i)
+                for (uint32_t j = 0; j < nb; ++j)
+                {
+                    const CnLevel& A = levels[sa + i];
+                    const CnLevel& B = levels[sb + j];
+                    if (std::fabs(A.s - B.s) > world.stepLimit(A, B))
+                        continue;
+                    bool ok;
+                    if (fast)
+                    {
+                        ok = true;
+                        ++st.fastLinks;
+                    }
+                    else
+                    {
+                        st.sweeps += 2;
+                        const bool f = world.move(axp, azp, ha, A, bxp, bzp, hb, B);
+                        const bool g = world.move(bxp, bzp, hb, B, axp, azp, ha, A);
+                        ok = f && g;
+                        if (f != g)
+                            ++st.oneWay;
+                    }
+                    if (ok)
+                        pairs.push_back({ std::fabs(A.t - B.t), (int)i, (int)j });
+                }
+            std::sort(pairs.begin(), pairs.end(), [](const Pair& x, const Pair& y)
+            {
+                if (x.d != y.d) return x.d < y.d;
+                if (x.a != y.a) return x.a < y.a;
+                return x.b < y.b;
+            });
+            const int dirBA = (dirAB + 2) & 3;
+            for (const Pair& p : pairs)
+            {
+                CnLevel& A = levels[sa + p.a];
+                CnLevel& B = levels[sb + p.b];
+                if (A.con[dirAB] != 0xff || B.con[dirBA] != 0xff)
+                    continue;
+                if (p.a > 62 || p.b > 62)
+                    continue;
+                A.con[dirAB] = (uint8_t)p.b;
+                B.con[dirBA] = (uint8_t)p.a;
+                ++st.links;
+            }
+        };
+
+        for (int j = 0; j < w; ++j)
+        {
+            const float z = cz(j);
+            double t0 = nowSec();
+            for (int i = 0; i < w; ++i)
+            {
+                const float x = cx(i);
+                world.hitsAt(x, z, curHits[i]);
+                st.hitTests += (long)curHits[i].size();
+                world.levelsAt(x, z, curHits[i], tmp);
+                const int cell = i + j * w;
+                start[cell] = (uint32_t)levels.size();
+                for (int k = (int)tmp.size() - 1; k >= 0; --k)
+                    levels.push_back(tmp[k]);
+                start[cell + 1] = (uint32_t)levels.size();
+                ++st.cells;
+            }
+            double t1 = nowSec();
+            st.secLevels += t1 - t0;
+            for (int i = 0; i < w; ++i)
+            {
+                const float x = cx(i);
+                const int cell = i + j * w;
+                if (i > 0)  // with the cell at -x: from there +x is Recast direction 2
+                    link(cell - 1, x - cs, z, curHits[i - 1], cell, x, z, curHits[i], 2);
+                if (j > 0)  // with the cell at -z: from there +z is Recast direction 1
+                    link(cell - w, x, z - cs, prevHits[i], cell, x, z, curHits[i], 1);
+            }
+            st.secLinks += nowSec() - t1;
+            std::swap(prevHits, curHits);
+        }
+        st.levels = (long)levels.size();
+    }
+}

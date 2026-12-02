@@ -28,6 +28,8 @@ bool gDoNotFilterDeepWater = false;
 
 std::string gMapSettingsFilename;
 
+extern std::string gNavGridDir;
+
 namespace MMAP
 {
     TerrainBuilder::TerrainBuilder(bool skipLiquid, bool quick) : m_skipLiquid(skipLiquid), m_V9(nullptr), m_V8(nullptr), m_quick(quick), m_mapId(0) { }
@@ -63,18 +65,38 @@ namespace MMAP
                 loopEnd = V8_SIZE_SQ;
                 loopInc = 1;
                 break;
+            case CORNER_TOP_LEFT:
+            case CORNER_TOP_RIGHT:
+            case CORNER_BOTTOM_LEFT:
+            case CORNER_BOTTOM_RIGHT:
+                loopStart = portion == CORNER_TOP_LEFT ? 0 : portion == CORNER_TOP_RIGHT ? V8_SIZE - 1
+                          : portion == CORNER_BOTTOM_LEFT ? V8_SIZE_SQ - V8_SIZE : V8_SIZE_SQ - 1;
+                loopEnd = loopStart + 1;
+                loopInc = 1;
+                break;
         }
     }
 
     /**************************************************************************/
     void TerrainBuilder::loadMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData)
     {
-        if (loadMap(mapID, tileX, tileY, meshData, ENTIRE))
+        // The navigation grid: the neighbours' strips also for a tile without terrain of its own, and the diagonal
+        // neighbours' corner squares, so the cells along an edge and at a corner see the same triangles in every tile
+        // whose grid holds them (its own cells or its border ring).
+        const bool own = loadMap(mapID, tileX, tileY, meshData, ENTIRE);
+        if (own || !gNavGridDir.empty())
         {
             loadMap(mapID, tileX + 1, tileY, meshData, LEFT);
             loadMap(mapID, tileX - 1, tileY, meshData, RIGHT);
             loadMap(mapID, tileX, tileY + 1, meshData, TOP);
             loadMap(mapID, tileX, tileY - 1, meshData, BOTTOM);
+        }
+        if (!gNavGridDir.empty())
+        {
+            loadMap(mapID, tileX + 1, tileY + 1, meshData, CORNER_TOP_LEFT);
+            loadMap(mapID, tileX - 1, tileY + 1, meshData, CORNER_TOP_RIGHT);
+            loadMap(mapID, tileX + 1, tileY - 1, meshData, CORNER_BOTTOM_LEFT);
+            loadMap(mapID, tileX - 1, tileY - 1, meshData, CORNER_BOTTOM_RIGHT);
         }
     }
 
@@ -232,8 +254,13 @@ namespace MMAP
                 }
                 else
                 {
+                    // One liquid type for the whole tile, from the header. The navmesh leaves the liquid of
+                    // such tiles out (most of them are open sea); the navigation grid takes it as that of any
+                    // other tile.
                     std::fill_n(&liquid_entry[0][0], 16 * 16, lheader.liquidType);
                     std::fill_n(&liquid_flags[0][0], 16 * 16, lheader.liquidFlags);
+                    if (!gNavGridDir.empty())
+                        liquid_type_loaded = true;
                 }
 
                 if (!(lheader.flags & MAP_LIQUID_NO_HEIGHT))
@@ -589,6 +616,19 @@ namespace MMAP
     {
         m_mapId = mapID;
         VMAPLoadResult result = vmapManager.loadMap("vmaps", mapID, tileX, tileY);
+        // The navigation grid: the models of the eight neighbouring tiles too. A tile's model list holds the models
+        // the vmap assembler gave the tile, and a model that reaches over the tile's edge is not always in the
+        // neighbour's list; with the neighbours' lists both tiles build the cells along their edge from the same
+        // models, and a tile only a neighbour's model reaches into gets its levels.
+        if (!gNavGridDir.empty())
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    const int nx = int(tileX) + dx, ny = int(tileY) + dy;
+                    if ((dx || dy) && nx >= 0 && ny >= 0 && nx < 64 && ny < 64 &&
+                        vmapManager.loadMap("vmaps", mapID, nx, ny) == VMAP_LOAD_RESULT_OK)
+                        result = VMAP_LOAD_RESULT_OK;
+                }
         InstanceTreeMap instanceTrees;
         vmapManager.getInstanceMapTree(instanceTrees);
         ModelInstance* models = nullptr;
@@ -730,7 +770,8 @@ namespace MMAP
 
         /// First: remove from terrain all triangles inside any model.
         meshData.vmapLastTriangle = meshData.solidTris.size() / 3;
-        if (m_quick)
+        // The navigation grid keeps the terrain under every model and lets its collision decide, as the client does.
+        if (m_quick || !gNavGridDir.empty())
             return true;
         float* terrainInsideModelsVerts = new float[meshData.solidVerts.size()];
         for (int i = 0; i < meshData.solidVerts.size(); ++i)
@@ -905,6 +946,14 @@ namespace MMAP
     void TerrainBuilder::unloadVMap(uint32 mapID, uint32 tileX, uint32 tileY)
     {
         vmapManager.unloadMap(mapID, tileX, tileY);
+        if (!gNavGridDir.empty())
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    const int nx = int(tileX) + dx, ny = int(tileY) + dy;
+                    if ((dx || dy) && nx >= 0 && ny >= 0 && nx < 64 && ny < 64)
+                        vmapManager.unloadMap(mapID, nx, ny);
+                }
     }
 
     /**************************************************************************/

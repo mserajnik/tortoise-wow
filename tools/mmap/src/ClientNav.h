@@ -1,0 +1,172 @@
+#ifndef MMAP_CLIENT_NAV_H
+#define MMAP_CLIENT_NAV_H
+
+// The client's movement rules for the navigation grid of MoveMapGen.
+//
+// The 1.12 client moves a body that is a square box of half-width r and height
+// H over an inverted square pyramid whose apex is the feet (the bevel rises
+// 1.849399 yd per yard out). It sweeps that body against every collision face
+// it approaches from the front (one-sided faces), steps up any riser within its
+// step height whatever the riser's slope, and stands on a face whose slope is
+// within its floor limit. This file decides the navigation grid's levels and
+// their links by those rules, measured directly against the collision
+// triangles, in place of Recast's voxel filters (slope marking, low-hanging
+// obstacles, ledges, headroom, erosion and the median filter).
+//
+// For a point (x, z) and a triangle, the feet heights at which the body would
+// overlap the triangle form one interval [lo, hi]: hi is where the body comes to
+// rest on the triangle when dropped from above (the pyramid touches it), lo where
+// the box top would touch it from below. A level is the top of such an interval
+// of an up-facing support triangle where the body is free; the connections
+// between levels of neighbouring cells are tested with the client's moves: lift,
+// horizontal sweep, settle.
+
+#include <cstdint>
+#include <vector>
+
+namespace MMAP
+{
+    enum CnTriFlags : uint8_t
+    {
+        CN_TERRAIN = 1,  // a terrain triangle (else a model triangle)
+        CN_SUPPORT = 2,  // a body may stand on it
+    };
+
+    // Support classes, in order of preference.
+    enum CnClass : uint8_t
+    {
+        CN_NONE = 0,
+        CN_STEEP = 1,  // NAV_STEEP_SLOPES
+        CN_GROUND = 2,
+    };
+
+    struct CnConfig
+    {
+        float radius = 0.2f;              // body half-width r
+        float height = 1.5f;              // body height H
+        float cone = 1.849399f;           // rise of the foot pyramid per yard out
+        float contact = 1.0f / 36.0f;     // overlap the client ignores (contact distance)
+        float stepTransition = 1.2f;      // riser between terrain and model
+        float stepOther = 1.8f;           // any other riser
+        float cosGround = 0.6156615f;     // cos 52
+        float cosSteepTerrain = 0.2588190f; // cos 75
+        float cosSteepModel = 0.4848096f; // cos 61
+        float lift = 0.05f;               // lift above the higher level for the horizontal sweep
+        float supportTol = 0.05f;         // contacts within this of a level carry it
+        float flatFace = 0.5f;            // |normal y| from which a face through the body blocks from both sides
+        float stepLift = 0.0f;            // when > 0, the client's step after a refused sweep (see move)
+    };
+
+    struct CnTri
+    {
+        float v[9];      // three vertices (Recast coordinates: x, y up, z)
+        float n[3];      // unit normal of the client's front
+        float bmin[3];
+        float bmax[3];
+        uint8_t flags;
+        uint8_t cls;     // CnClass when it carries a body
+        int src;         // index of the triangle in the input
+    };
+
+    struct CnHit
+    {
+        int tri;
+        float lo, hi, s; // feet-height interval of overlap; s: height of the contact point at hi
+        bool edge;       // the contact point lies on an edge of the triangle (a ridge or a riser top)
+    };
+
+    struct CnLevel
+    {
+        float t;         // feet height
+        float s;         // riser measure: the height of the contact when it is an edge, else the feet height
+        uint8_t cls;     // CnClass
+        uint8_t terrain; // the carrying contact is terrain
+        uint8_t con[4];  // partner level index in the neighbour cell (Recast direction), 0xff none
+    };
+
+    struct CnStats
+    {
+        long cells = 0, hitTests = 0, levels = 0, links = 0, oneWay = 0, fastLinks = 0, sweeps = 0;
+        double secLevels = 0, secLinks = 0;
+    };
+
+    class CnWorld
+    {
+    public:
+        CnConfig cfg;
+        std::vector<CnTri> tris;
+
+        // Builds the triangle list and its 2D bucket grid over [minx, maxx] x [minz, maxz].
+        void build(const float* verts, const int* triIdx, int ntris, const uint8_t* flags, const uint8_t* cls,
+                   float minx, float minz, float maxx, float maxz);
+
+        // Triangles whose bounds overlap the rectangle (each once).
+        void query(float minx, float minz, float maxx, float maxz, std::vector<int>& out) const;
+
+        // Overlap interval of the body over the axis-aligned centre segment (ax, az) to
+        // (bx, bz) (a point when equal) with half-width r. False when the triangle misses
+        // the footprint.
+        bool footprint(const CnTri& t, float ax, float az, float bx, float bz, float r,
+                       float& lo, float& hi, float& s, bool* edge = nullptr) const;
+
+        // Height of the triangle's plane at (x, z) when the point lies in its projection.
+        bool heightAt(const CnTri& t, float x, float z, float& y) const;
+
+        // Overlap intervals of every triangle under the point's footprint.
+        void hitsAt(float x, float z, std::vector<CnHit>& out) const;
+
+        // Levels at a point from its hits, highest first.
+        void levelsAt(float x, float z, const std::vector<CnHit>& hits, std::vector<CnLevel>& out) const;
+
+        // One move of the body from level a at c to level b at n (lift, horizontal sweep, settle). With
+        // cfg.stepLift a move the plain sweep refuses is tried again as the client steps: lift from a by up to
+        // the step (the pair's riser limit, at most cfg.stepLift) or to the first face above, sweep there, settle on b.
+        bool move(float cx, float cz, const std::vector<CnHit>& hc, const CnLevel& a,
+                  float nx, float nz, const std::vector<CnHit>& hn, const CnLevel& b) const;
+
+        // Riser limit between two levels.
+        float stepLimit(const CnLevel& a, const CnLevel& b) const
+        {
+            return a.terrain != b.terrain ? cfg.stepTransition : cfg.stepOther;
+        }
+
+        bool allTerrain(const std::vector<CnHit>& h) const
+        {
+            for (const CnHit& x : h)
+                if (!(tris[x.tri].flags & CN_TERRAIN))
+                    return false;
+            return true;
+        }
+
+    private:
+        float m_gminx = 0, m_gminz = 0, m_bucket = 2.0f;
+        int m_gw = 0, m_gh = 0;
+        std::vector<int> m_start;
+        std::vector<int> m_items;
+        mutable std::vector<uint32_t> m_stamp;
+        mutable uint32_t m_stampId = 0;
+    };
+
+    // Levels and links of a square grid of cells (a whole map tile with its border).
+    class CnGrid
+    {
+    public:
+        int w = 0;            // cells per side
+        float ox = 0, oz = 0; // world position of cell (0, 0)'s lower corner
+        float cs = 0;
+        // The navigation grid (ng1): a cell's centre from its index on the world's lattice of cells, so that every tile
+        // whose grid holds a cell (its own cells or its border ring) puts it at the same float position; from the
+        // tile's own origin (ox + (i + 0.5) * cs) two tiles differed in the last bits, and a level on a knife edge
+        // could exist in one tile's grid and not the other's.
+        long long ix0 = 0, iz0 = 0;
+        double csd = 0;
+        float cx(int i) const { return csd > 0 ? (float)((ix0 + i + 0.5) * csd) : ox + (i + 0.5f) * cs; }
+        float cz(int j) const { return csd > 0 ? (float)((iz0 + j + 0.5) * csd) : oz + (j + 0.5f) * cs; }
+        std::vector<uint32_t> start;  // per cell, index of its first level; size w*w+1
+        std::vector<CnLevel> levels;  // per cell ascending by t
+
+        void build(const CnWorld& world, int cells, float originX, float originZ, float cellSize, CnStats& st);
+    };
+}
+
+#endif

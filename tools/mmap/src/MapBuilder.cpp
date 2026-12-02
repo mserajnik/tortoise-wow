@@ -24,10 +24,16 @@
 #include "Maps/GridMapDefines.h"
 #include "DetourNavMeshBuilder.h"
 #include "DetourCommon.h"
+#include "NavGridEncoder.h"
+#include <chrono>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace VMAP;
 
 extern std::string gMapSettingsFilename;
+extern std::string gNavGridDir;
 
 namespace MMAP
 {
@@ -35,7 +41,8 @@ namespace MMAP
 
     MapBuilder::MapBuilder(bool skipLiquid, bool skipContinents, bool skipJunkMaps, bool skipBattlegrounds, bool debugOutput, bool bigBaseUnit, bool quick, const char* offMeshFilePath) :
         m_terrainBuilder(nullptr), m_debugOutput(debugOutput), m_offMeshFilePath(offMeshFilePath), m_skipContinents(skipContinents), m_skipJunkMaps(skipJunkMaps),
-        m_skipBattlegrounds(skipBattlegrounds), m_quick(quick), m_bigBaseUnit(bigBaseUnit), m_rcContext(nullptr), m_cancel(false), m_anyError(false)
+        m_skipBattlegrounds(skipBattlegrounds), m_quick(quick), m_bigBaseUnit(bigBaseUnit), m_rcContext(nullptr), m_cancel(false), m_anyError(false),
+        m_pending(0)
     {
         m_terrainBuilder = new TerrainBuilder(skipLiquid, quick);
 
@@ -158,11 +165,23 @@ namespace MMAP
 
 	void MapBuilder::WaitForAllTilesToBeBuild()
 	{
-		while (!m_tileQueue.Empty())
-		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-		}
+		waitForQueue();
 	}
+
+    // Waits until no tile is queued or running.
+    void MapBuilder::waitForQueue()
+    {
+        while (!m_tileQueue.Empty() || m_pending.load() > 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        }
+    }
+
+    void MapBuilder::pushTile(const TileInfo& tileInfo)
+    {
+        ++m_pending;
+        m_tileQueue.Push(tileInfo);
+    }
 
 	void MapBuilder::ShutdownAsyncBuilders()
 	{
@@ -258,7 +277,7 @@ namespace MMAP
         tileInfo.m_curTile = 0;
         tileInfo.m_tileCount = uint32(tiles->size());
         memcpy(&tileInfo.m_navMeshParams, navMesh->getParams(), sizeof(dtNavMeshParams));
-        m_tileQueue.Push(tileInfo);
+        pushTile(tileInfo);
 
         std::vector<TileBuilder*> workers;
         for (unsigned int i = 0; i < 1; ++i)
@@ -266,11 +285,7 @@ namespace MMAP
             workers.push_back(new TileBuilder(this, false, m_quick, m_bigBaseUnit, m_debugOutput));
         }
 
-
-        while (!m_tileQueue.Empty())
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-        }
+        waitForQueue();
 
         m_cancel.store(true);
 
@@ -336,7 +351,7 @@ namespace MMAP
             tileInfo.m_curTile = currentTile;
             tileInfo.m_tileCount = uint32(tiles->size());
             memcpy(&tileInfo.m_navMeshParams, navMesh->getParams(), sizeof(dtNavMeshParams));
-            m_tileQueue.Push(tileInfo);
+            pushTile(tileInfo);
         }
 
         dtFreeNavMesh(navMesh);
@@ -390,6 +405,10 @@ namespace MMAP
             navMesh = nullptr;
             return;
         }
+
+        // the navigation grid's build writes no navmesh files
+        if (!gNavGridDir.empty())
+            return;
 
         char fileName[25];
         sprintf(fileName, "mmaps/%03u.mmap", mapID);
@@ -798,6 +817,91 @@ namespace MMAP
         // List here Transport gameobjects you want to extract.
         buildGameObject(GameObjectModelName(3015, "Transportship.wmo") + ".vmo", 3015);
         buildGameObject(GameObjectModelName(3031, "Transport_Zeppelin.wmo") + ".vmo", 3031);
+    }
+
+    void MapBuilder::buildNavGrid(int onlyMap)
+    {
+        std::vector<uint32> maps;
+        for (TileList::iterator it = m_tiles.begin(); it != m_tiles.end(); ++it)
+            if (onlyMap >= 0 ? it->first == uint32(onlyMap) : !shouldSkipMap(it->first))
+                maps.push_back(it->first);
+        if (onlyMap >= 0 && maps.empty())
+            maps.push_back(uint32(onlyMap));
+        mkdir(gNavGridDir.c_str(), 0775);
+        mkdir((gNavGridDir + "/stage").c_str(), 0775);
+        mkdir((gNavGridDir + "/report").c_str(), 0775);
+        FILE* log = fopen((gNavGridDir + "/report/build.tsv").c_str(), "a");
+        if (log)
+        {
+            fprintf(log, "map\ttiles\twritten\tfailed\tverify_errors\tborder_issues\tbytes\tgrid_sec\tencode_sec\n");
+            fflush(log);
+        }
+        StartupAsyncBuilders();
+        for (uint32 mapID : maps)
+        {
+            char name[16];
+            snprintf(name, sizeof(name), "%03u", mapID);
+            const std::string stage = gNavGridDir + "/stage/" + name;
+            mkdir(stage.c_str(), 0775);
+            const auto t0 = std::chrono::steady_clock::now();
+            // every neighbour of a tile with data too: the neighbours' models may reach into it (see
+            // TerrainBuilder::loadVMap); a tile that gets no data writes no grid
+            {
+                std::set<uint32>* tiles = getTileList(mapID);
+                std::set<uint32> more;
+                for (uint32 packed : *tiles)
+                {
+                    uint32 tx, ty;
+                    StaticMapTree::unpackTileID(packed, tx, ty);
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            if (int(tx) + dx >= 0 && int(ty) + dy >= 0 && int(tx) + dx < 64 && int(ty) + dy < 64)
+                                more.insert(StaticMapTree::packTileID(tx + dx, ty + dy));
+                }
+                tiles->insert(more.begin(), more.end());
+            }
+            buildMap(mapID);
+            waitForQueue();
+            const auto t1 = std::chrono::steady_clock::now();
+            NavGridEncodeParams p;
+            p.name = name;
+            p.map = int(mapID);
+            p.stageDir = stage;
+            p.outDir = gNavGridDir;
+            p.reportDir = gNavGridDir + "/report";
+            p.mapsDir = "maps";
+            p.offMeshPath = m_offMeshFilePath ? m_offMeshFilePath : "";
+            p.threads = int(std::max(1u, std::thread::hardware_concurrency()));
+            NavGridEncodeResult r;
+            if (!NavGridEncodeMap(p, r))
+            {
+                printf("[Map %03u] Navigation grid: %ld of %ld tiles failed the verify\n", mapID, r.failed, r.tiles);
+                m_anyError.store(true);
+            }
+            NavGridOffMeshReport(p);
+            const auto t2 = std::chrono::steady_clock::now();
+            // the stage is the build's temporary data (NAVGRID_KEEPSTAGE keeps it for diagnostics)
+            if (getenv("NAVGRID_KEEPSTAGE") && *getenv("NAVGRID_KEEPSTAGE"))
+                ;
+            else if (DIR* d = opendir(stage.c_str()))
+            {
+                while (dirent* e = readdir(d))
+                    if (e->d_name[0] != '.')
+                        remove((stage + "/" + e->d_name).c_str());
+                closedir(d);
+            }
+            if (!getenv("NAVGRID_KEEPSTAGE") || !*getenv("NAVGRID_KEEPSTAGE"))
+                rmdir(stage.c_str());
+            if (log)
+            {
+                fprintf(log, "%s\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%.1f\t%.1f\n", name, r.tiles, r.written, r.failed, r.verifyErrors, r.borderIssues,
+                        r.bytes, std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count());
+                fflush(log);
+            }
+        }
+        ShutdownAsyncBuilders();
+        if (log)
+            fclose(log);
     }
 
 	void MapBuilder::StartupAsyncBuilders()

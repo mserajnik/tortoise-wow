@@ -156,6 +156,8 @@ namespace MMAP
         void WorkerThread();
         bool shouldSkipTile(uint32 mapID, uint32 tileX, uint32 tileY);
         void buildTile(uint32 mapID, uint32 tileX, uint32 tileY, dtNavMesh* navMesh, uint32 curTile, uint32 tileCount);
+        // --navGrid: the tile's grid into the grid stage (NavGridStage.cpp)
+        void buildNavGridTile(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, float bmin[3], float bmax[3]);
 
         // move map building
         void buildMoveMapTile(uint32 mapID,

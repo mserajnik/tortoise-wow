@@ -40,7 +40,12 @@ namespace MMAP
         RIGHT   = 2,
         LEFT    = 3,
         BOTTOM  = 4,
-        ENTIRE  = 5
+        ENTIRE  = 5,
+        // the navigation grid: the one square of a diagonal neighbour next to the tile's corner
+        CORNER_TOP_LEFT = 6,
+        CORNER_TOP_RIGHT = 7,
+        CORNER_BOTTOM_LEFT = 8,
+        CORNER_BOTTOM_RIGHT = 9
     };
 
     enum Grid

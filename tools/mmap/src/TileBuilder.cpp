@@ -4,6 +4,7 @@
 
 
 bool gForceOutput = false;
+extern std::string gNavGridDir;
 
 static const int NAVMESHSET_MAGIC = 'M' << 24 | 'S' << 16 | 'E' << 8 | 'T'; //'MSET';
 static const int NAVMESHSET_VERSION = 1;
@@ -241,19 +242,22 @@ namespace MMAP
                     printf("[Map %03i] Failed creating navmesh for tile %i,%i !\n", tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY);
                     m_mapBuilder->m_anyError.store(true);
                     dtFreeNavMesh(navMesh);
+                    m_mapBuilder->tileDone();
                     continue;
                 }
 
                 buildTile(tileInfo.m_mapId, tileInfo.m_tileX, tileInfo.m_tileY, navMesh, tileInfo.m_curTile, tileInfo.m_tileCount);
 
                 dtFreeNavMesh(navMesh);
+                m_mapBuilder->tileDone();
             }
         }
     }
 
     void TileBuilder::buildTile(uint32 mapID, uint32 tileX, uint32 tileY, dtNavMesh* navMesh, uint32 curTile, uint32 tileCount)
     {
-        if (shouldSkipTile(mapID, tileX, tileY))
+        // a navmesh tile that exists is built again only with --force; the navigation grid builds every tile
+        if (gNavGridDir.empty() && shouldSkipTile(mapID, tileX, tileY))
             return;
         printf("[Map %03i] Building tile [%02u,%02u] (%02u / %02u)    \n", mapID, tileX, tileY, curTile, tileCount);
 
@@ -286,8 +290,11 @@ namespace MMAP
 
         m_terrainBuilder->loadOffMeshConnections(mapID, tileX, tileY, meshData, m_mapBuilder->m_offMeshFilePath);
 
-        // build navmesh tile
-        buildMoveMapTile(mapID, tileX, tileY, meshData, bmin, bmax, navMesh);
+        // build navmesh tile, or with --navGrid, the tile's navigation grid
+        if (!gNavGridDir.empty())
+            buildNavGridTile(mapID, tileX, tileY, meshData, bmin, bmax);
+        else
+            buildMoveMapTile(mapID, tileX, tileY, meshData, bmin, bmax, navMesh);
         m_terrainBuilder->unloadVMap(mapID, tileX, tileY);
     }
 

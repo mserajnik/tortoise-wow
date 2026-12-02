@@ -24,6 +24,7 @@
 #endif
 
 extern bool gForceOutput;
+extern std::string gNavGridDir;
 extern bool gDoNotFilterDeepWater;
 extern std::string gMapSettingsFilename;
 
@@ -87,6 +88,7 @@ void printUsage()
     printf("--silent : Make script friendly. No wait for user input, error, completion.\n");
     printf("--force : Generate mmtiles even if it's already exist.\n");
     printf("--doNotFilterDeepWater : Generate navmesh on deep water.\n");
+    printf("--navGrid [dir] : Build the navigation grid (client rules, no navmesh) into dir, with the verify and reports.\n");
     printf("--offMeshInput [file.*] : Path to file containing off mesh connections data.\n\n");
     printf("Example:\nmovemapgen (generate all mmap with default arg\n"
            "movemapgen 0 (generate map 0)\n"
@@ -223,6 +225,14 @@ bool handleArgs(int argc, char** argv,
 		{
             gDoNotFilterDeepWater = true;
 		}
+        else if (strcmp(argv[i], "--navGrid") == 0)
+        {
+            // the navigation grid (client rules, no navmesh) into the folder
+            param = argv[++i];
+            if (!param)
+                return false;
+            gNavGridDir = param;
+        }
         else if (strcmp(argv[i], "--quick") == 0)
         {
             quick = true;
@@ -326,7 +336,9 @@ int main(int argc, char** argv)
 
     MapBuilder builder(skipLiquid, skipContinents, skipJunkMaps, skipBattlegrounds, debugOutput, bigBaseUnit, quick, offMeshInputPath);
 
-    if (tileX > -1 && tileY > -1 && mapnum >= 0)
+    if (!gNavGridDir.empty())
+        builder.buildNavGrid(mapnum);
+    else if (tileX > -1 && tileY > -1 && mapnum >= 0)
     {
         builder.buildSingleTile(mapnum, tileX, tileY);
     }

@@ -19,6 +19,7 @@
 #ifndef _MAP_BUILDER_H
 #define _MAP_BUILDER_H
 
+#include <atomic>
 #include <vector>
 #include <set>
 #include <map>
@@ -87,6 +88,13 @@ namespace MMAP
             void buildGameObject(std::string modelName, uint32 displayId);
             void buildTransports();
 
+            // --navGrid DIR: the navigation grid of one map (onlyMap) or of every map (-1), map after map: every tile's
+            // grid to DIR/stage, then the encoder with the verify, the map index and the off-mesh report; the stage is
+            // deleted after each map
+            void buildNavGrid(int onlyMap);
+            void pushTile(const TileInfo& tileInfo);
+            void tileDone() { --m_pending; }
+
         private:
             // detect maps and tiles
             void discoverTiles();
@@ -101,6 +109,8 @@ namespace MMAP
 
             bool shouldSkipMap(uint32 mapID);
             bool isTransportMap(uint32 mapID);
+
+            void waitForQueue();
             
 
             TileList m_tiles;
@@ -123,6 +133,8 @@ namespace MMAP
             std::vector<TileBuilder*> workers;
 
             ProducerConsumerQueue<TileInfo> m_tileQueue;
+
+            std::atomic<int> m_pending;  // queued or running tiles
     };
 
     struct MapSettings
