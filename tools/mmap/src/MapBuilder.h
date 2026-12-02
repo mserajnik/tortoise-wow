@@ -95,6 +95,8 @@ namespace MMAP
             // grid (after the solid-model rule's survey) to DIR/stage, then the encoder with the verify, the map
             // index and the off-mesh report; the stage is deleted after each map
             void buildNavGrid(int onlyMap);
+            // the navigation grids of the transport and elevator models, in model coordinates (DIR/goDDDDD_*.ngt)
+            void buildTransportGrids();
 
             // the solid-model rule's (ClientSolids.h) decisions for a tile, or null when the map has none
             const CnTileSolids* solidsFor(uint32 mapID, uint32 tileX, uint32 tileY);

@@ -359,4 +359,91 @@ namespace MMAP
         }
         rcFreeHeightField(liquids);
     }
+
+    // The navigation grid of a transport or elevator model (MapBuilder::buildTransportGrids): the client-rule grid of
+    // the model's triangles alone, in model coordinates (Recast order, as the world's), cut into the tiles of the world's
+    // lattice that the model covers, written as grid stage files STAGEDIR/goDDDDD_AA_BB.ngs with the display id as
+    // the map; no terrain, liquid, solid-model rule or spawn exits. Returns the number of tiles written.
+    int buildModelGridStage(const float* verts, int nverts, const int* tris, int ntris, uint32 displayId, const std::string& stageDir)
+    {
+        const float cs = 0.2666666f;
+        const float tileSize = 533.33333f;
+        const int TILE = 2000, border = 5;
+        MMAP::CnWorld world;
+        MMAP::CnConfig& cc = world.cfg;
+        cc.radius = 0.3f;
+        cc.height = 1.5f;
+        cc.stepTransition = 1.2f;
+        cc.stepOther = 1.8f;
+        cc.cosGround = cosf(52.0f / 180.0f * RC_PI);
+        cc.cosSteepTerrain = cosf(75.0f / 180.0f * RC_PI);
+        cc.cosSteepModel = cosf(61.0f / 180.0f * RC_PI);
+        cc.stepLift = 1.2f;
+        std::vector<uint8> flags(ntris), cls(ntris);
+        float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+        for (int v = 0; v < nverts; ++v)
+            for (int a = 0; a < 3; ++a)
+            {
+                lo[a] = std::min(lo[a], verts[v * 3 + a]);
+                hi[a] = std::max(hi[a], verts[v * 3 + a]);
+            }
+        float norm[3];
+        for (int i = 0; i < ntris; ++i)
+        {
+            const int* tri = &tris[i * 3];
+            gridTriNormal(&verts[tri[0] * 3], &verts[tri[1] * 3], &verts[tri[2] * 3], norm);
+            cls[i] = norm[1] > cc.cosGround ? MMAP::CN_GROUND : norm[1] > cc.cosSteepModel ? MMAP::CN_STEEP : MMAP::CN_NONE;
+            flags[i] = MMAP::CN_SUPPORT;
+        }
+        int written = 0;
+        printf("[GO %05u] %d triangles, box %.1f %.1f %.1f to %.1f %.1f %.1f\n", displayId, ntris, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+        for (int tix = (int)floorf(lo[0] / tileSize); tix <= (int)floorf(hi[0] / tileSize); ++tix)
+            for (int tiz = (int)floorf(lo[2] / tileSize); tiz <= (int)floorf(hi[2] / tileSize); ++tiz)
+            {
+                const int cells = TILE + 2 * border;
+                const float gx = tix * tileSize - border * cs, gz = tiz * tileSize - border * cs;
+                MMAP::CnWorld w2;
+                w2.cfg = cc;
+                w2.build(verts, tris, ntris, flags.data(), cls.data(), gx - 1.0f, gz - 1.0f, gx + cells * cs + 1.0f, gz + cells * cs + 1.0f);
+                MMAP::CnGrid grid;
+                MMAP::CnStats st;
+                grid.build(w2, cells, gx, gz, cs, st);
+                if (grid.levels.empty())
+                    continue;
+                char name[64];
+                snprintf(name, sizeof(name), "/go%05u_%02d_%02d.ngs", displayId, tix + 32, tiz + 32);
+                gzFile df = gzopen((stageDir + name).c_str(), "wb1");
+                if (!df)
+                    continue;
+                const int32 hdr[2] = { cells, border };
+                const float org[3] = { grid.ox, grid.oz, grid.cs };
+                const int32 id[4] = { (int32)displayId, 31 - tix, 31 - tiz, (int32)grid.levels.size() };
+                gzWriteAll(df, "NGS1", 1, 4);
+                gzWriteAll(df, hdr, sizeof(hdr), 1);
+                gzWriteAll(df, org, sizeof(org), 1);
+                gzWriteAll(df, id, sizeof(id), 1);
+                std::vector<uint8> cnt((size_t)cells * cells);
+                for (int c = 0; c < cells * cells; ++c)
+                    cnt[c] = (uint8)(grid.start[c + 1] - grid.start[c]);
+                gzWriteAll(df, cnt.data(), 1, cnt.size());
+                std::vector<uint8> rec;
+                rec.reserve(grid.levels.size() * 9);
+                for (const MMAP::CnLevel& L : grid.levels)
+                {
+                    const uint8 area = L.cls == MMAP::CN_GROUND ? AREA_GROUND : AREA_STEEP_SLOPE;
+                    const uint8 info = (uint8)((area & 15) | ((L.cls & 3) << 5));
+                    const uint8* tb = (const uint8*)&L.t;
+                    rec.insert(rec.end(), tb, tb + 4);
+                    rec.push_back(info);
+                    rec.insert(rec.end(), L.con, L.con + 4);
+                }
+                gzWriteAll(df, rec.data(), 1, rec.size());
+                const int32 ne = 0;
+                gzWriteAll(df, &ne, sizeof(ne), 1);
+                gzclose(df);
+                printf("[GO %05u] tile %d,%d: %zu levels\n", displayId, tix, tiz, grid.levels.size());
+                ++written;
+            }
+        return written;
+    }
 }

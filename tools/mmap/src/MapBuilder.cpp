@@ -1024,6 +1024,90 @@ namespace MMAP
             fclose(log);
     }
 
+    int buildModelGridStage(const float* verts, int nverts, const int* tris, int ntris, uint32 displayId, const std::string& stageDir);
+
+    // The transport and elevator models that get a navigation grid: (display id, model file). The doors of the
+    // elevator displays 462 and 562 have no floor to build on.
+    static std::vector<std::pair<uint32, std::string>> TransportModels()
+    {
+        return {
+            { 3015, "Transportship.wmo" }, { 3031, "Transport_Zeppelin.wmo" }, { 7087, "Transportship_Ne.wmo" },
+            { 360, "Elevatorcar.m2" }, { 455, "Undeadelevator.m2" }, { 561, "Ironforgeelevator.m2" },
+            { 807, "Gnomeelevatorcar01.m2" }, { 808, "Gnomeelevatorcar02.m2" }, { 852, "Gnomeelevatorcar03.m2" },
+            { 1587, "Gnomehutelevator.m2" }, { 2454, "Burningsteppselevator.m2" }, { 3831, "Subwaycar.m2" },
+        };
+    }
+
+    void MapBuilder::buildTransportGrids()
+    {
+        mkdir(gNavGridDir.c_str(), 0775);
+        mkdir((gNavGridDir + "/stage").c_str(), 0775);
+        mkdir((gNavGridDir + "/report").c_str(), 0775);
+        FILE* log = fopen((gNavGridDir + "/report/build.tsv").c_str(), "a");
+        for (const auto& tm : TransportModels())
+        {
+            const uint32 displayId = tm.first;
+            const std::string model = GameObjectModelName(displayId, tm.second) + ".vmo";
+            WorldModel m;
+            if (!m.readFile("vmaps/" + model))
+            {
+                printf("[GO %05u] cannot open vmaps/%s\n", displayId, model.c_str());
+                m_anyError.store(true);
+                continue;
+            }
+            MeshData meshData;
+            vector<GroupModel> groupModels;
+            m.getGroupModels(groupModels);
+            const bool isM2 = model.find(".m2") != model.npos || model.find(".M2") != model.npos;
+            for (GroupModel& g : groupModels)
+            {
+                vector<Vector3> tempVertices;
+                vector<MeshTriangle> tempTriangles;
+                WmoLiquid* liquid = nullptr;
+                g.getMeshData(tempVertices, tempTriangles, liquid);
+                const int offset = meshData.solidVerts.size() / 3;
+                TerrainBuilder::copyVertices(tempVertices, meshData.solidVerts);
+                TerrainBuilder::copyIndices(tempTriangles, meshData.solidTris, offset, isM2);
+            }
+            if (!meshData.solidVerts.size())
+                continue;
+            TerrainBuilder::cleanVertices(meshData.solidVerts, meshData.solidTris);
+            char name[16];
+            snprintf(name, sizeof(name), "go%05u", displayId);
+            const std::string stage = gNavGridDir + "/stage/" + name;
+            mkdir(stage.c_str(), 0775);
+            const auto t0 = std::chrono::steady_clock::now();
+            const int n = buildModelGridStage(meshData.solidVerts.getCArray(), meshData.solidVerts.size() / 3, meshData.solidTris.getCArray(),
+                                              meshData.solidTris.size() / 3, displayId, stage);
+            const auto t1 = std::chrono::steady_clock::now();
+            NavGridEncodeParams p;
+            p.name = name;
+            p.map = int(displayId);
+            p.stageDir = stage;
+            p.outDir = gNavGridDir;
+            p.reportDir = gNavGridDir + "/report";
+            p.threads = int(std::max(1u, std::thread::hardware_concurrency()));
+            p.model = true;
+            NavGridEncodeResult r;
+            if (n > 0 && !NavGridEncodeMap(p, r))
+                m_anyError.store(true);
+            const auto t2 = std::chrono::steady_clock::now();
+            if (DIR* d = opendir(stage.c_str()))
+            {
+                while (dirent* e = readdir(d))
+                    if (e->d_name[0] != '.')
+                        remove((stage + "/" + e->d_name).c_str());
+                closedir(d);
+            }
+            rmdir(stage.c_str());
+            if (log)
+                fprintf(log, "%s\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%.1f\t%.1f\n", name, r.tiles, r.written, r.failed, r.verifyErrors, r.borderIssues,
+                        r.bytes, std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count());
+        }
+        if (log)
+            fclose(log);
+    }
+
 	void MapBuilder::StartupAsyncBuilders()
 	{
 		printf("Using %u threads to generate mmaps\n", std::thread::hardware_concurrency());

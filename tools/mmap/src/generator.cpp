@@ -347,7 +347,14 @@ int main(int argc, char** argv)
     MapBuilder builder(skipLiquid, skipContinents, skipJunkMaps, skipBattlegrounds, debugOutput, bigBaseUnit, quick, offMeshInputPath);
 
     if (!gNavGridDir.empty())
-        builder.buildNavGrid(mapnum);
+    {
+        // NAVGRID_TRANSPORTS_ONLY (a test): only the transport and elevator models
+        const bool transportsOnly = getenv("NAVGRID_TRANSPORTS_ONLY") && *getenv("NAVGRID_TRANSPORTS_ONLY");
+        if (!transportsOnly)
+            builder.buildNavGrid(mapnum);
+        if (mapnum < 0)
+            builder.buildTransportGrids();
+    }
     else if (tileX > -1 && tileY > -1 && mapnum >= 0)
     {
         builder.buildSingleTile(mapnum, tileX, tileY);
