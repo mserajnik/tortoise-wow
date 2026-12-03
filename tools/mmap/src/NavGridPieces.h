@@ -48,22 +48,27 @@ inline int& piecePolicy()
     static int p = 2;
     return p;
 }
-inline void tilePieces(const OwnView& o, int cap, bool steepSplit, std::vector<int32_t>& piece, std::vector<TPieceRect>& rects)
+// pieces of one filter group each (ground, steep, water transition, water, magma, slime), so that no filter the server
+// uses meets a level it excludes inside a piece it allows
+inline void tilePieces(const OwnView& o, int cap, std::vector<int32_t>& piece, std::vector<TPieceRect>& rects)
 {
     const int policy = piecePolicy();
     const int N = 2000;
     piece.assign(o.d.levels.size(), -1);
     rects.clear();
     auto lvlIdx = [&](int i, int j, int k) { return (size_t)o.s(i, j) + k; };
-    auto steep = [&](int i, int j, int k) { return groupOfArea(o.L(i, j, k).area()) == 1; };
+    // the class a piece keeps throughout
+    auto steep = [&](int i, int j, int k) -> int {
+        return (int)groupOfArea(o.L(i, j, k).area());
+    };
     std::vector<uint8_t> sa, sb;  // sheets: level per cell of the rectangle, row-major w x h
-    auto grow = [&](int i, int j, int k, bool st, bool xfirst, int& w, int& h, std::vector<uint8_t>& sh) {
+    auto grow = [&](int i, int j, int k, int st, bool xfirst, int& w, int& h, std::vector<uint8_t>& sh) {
         auto ok = [&](int x, int z, int nk) {
             if (nk == 0xff)
                 return false;
             if (piece[lvlIdx(x, z, nk)] >= 0)
                 return false;
-            if (steepSplit && steep(x, z, nk) != st)
+            if (steep(x, z, nk) != st)
                 return false;
             return true;
         };
@@ -149,9 +154,9 @@ inline void tilePieces(const OwnView& o, int cap, bool steepSplit, std::vector<i
     };
     std::vector<uint8_t> sc, sqbuf((size_t)cap * cap);
     // grown as a square: a column to the east and a row to the north in turn, each while it is fully linked
-    auto growSquare = [&](int i, int j, int k, bool st, int& w, int& h, std::vector<uint8_t>& sh) {
+    auto growSquare = [&](int i, int j, int k, int st, int& w, int& h, std::vector<uint8_t>& sh) {
         auto ok = [&](int x, int z, int nk) {
-            return nk != 0xff && piece[lvlIdx(x, z, nk)] < 0 && (!steepSplit || steep(x, z, nk) == st);
+            return nk != 0xff && piece[lvlIdx(x, z, nk)] < 0 && steep(x, z, nk) == st;
         };
         // the sheet in a cap x cap row-major work array, copied out at the end
         std::vector<uint8_t>& wk = sqbuf;
@@ -236,7 +241,7 @@ inline void tilePieces(const OwnView& o, int cap, bool steepSplit, std::vector<i
             {
                 if (piece[lvlIdx(i, j, k)] >= 0)
                     continue;
-                const bool st = steep(i, j, k);
+                const int st = steep(i, j, k);
                 int wa, ha, wb, hb, wc = 0, hc = 0;
                 int w, h;
                 const std::vector<uint8_t>* shp;
