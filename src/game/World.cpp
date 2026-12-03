@@ -805,11 +805,16 @@ void World::LoadConfigSettingsCommonPart(bool reload)
         setConfig(CONFIG_BOOL_NAVIGATION_DETOUR_FOR_MODULES, "Navigation.DetourForModules", false);
     setConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT, "Navigation.CreatureSearchLimit", 4096);
     setConfigMinMax(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT, "Navigation.WanderStepLimit", 0.0f, 0.0f, 10.0f);
+    setConfig(CONFIG_UINT32_NAVIGATION_CREATURE_WORK, "Navigation.CreatureWorkLimit", 60000);
+    setConfig(CONFIG_UINT32_NAVIGATION_PLAYER_WORK, "Navigation.PlayerWorkLimit", 60000);
+    setConfig(CONFIG_UINT32_NAVIGATION_QUERY_LOG_US, "Navigation.QueryLog", 0);
+    setConfig(CONFIG_BOOL_NAVIGATION_QUERY_LOG_INCOMPLETE, "Navigation.QueryLogIncomplete", false);
     setConfigMinMax(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL, "Navigation.StatsInterval", 0, 0, 3600);
+    std::string navLogsDir = sConfig.GetStringDefault("LogsDir", "");
+    if (!navLogsDir.empty() && navLogsDir.back() != '/' && navLogsDir.back() != '\\')
+        navLogsDir += '/';
     {
-        std::string logsDir = sConfig.GetStringDefault("LogsDir", "");
-        if (!logsDir.empty() && logsDir.back() != '/' && logsDir.back() != '\\')
-            logsDir += '/';
+        std::string const& logsDir = navLogsDir;
         NavStats::Configure(getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL), logsDir);
         if (getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL))
             sLog.outString("Navigation: timing counters every %u s in %snavstats.log.", getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL), logsDir.c_str());
@@ -822,17 +827,34 @@ void World::LoadConfigSettingsCommonPart(bool reload)
         navigation.cacheBlocks = getConfig(CONFIG_UINT32_NAVIGATION_CACHE_BLOCKS);
         navigation.creatureLimit = getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT);
         navigation.wanderStepLimit = getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT);
+        navigation.creatureWork = getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_WORK);
+        navigation.playerWork = getConfig(CONFIG_UINT32_NAVIGATION_PLAYER_WORK);
+        navigation.queryLogUs = getConfig(CONFIG_UINT32_NAVIGATION_QUERY_LOG_US);
+        navigation.queryLogIncomplete = getConfig(CONFIG_BOOL_NAVIGATION_QUERY_LOG_INCOMPLETE);
+        navigation.logsDir = navLogsDir;
         navigation.verifyTiles = getConfig(CONFIG_BOOL_NAVIGATION_VERIFY);
         navigation.gridPath = m_dataPath + "navgrid/";
         navigation.mapsPath = m_dataPath + "maps/";
         sNavGridMgr.Configure(navigation);
     }
     else
-        sNavGridMgr.Reconfigure(getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT), getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT));
+    {
+        NavGridSettings navigation = sNavGridMgr.Settings();
+        navigation.creatureLimit = getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT);
+        navigation.wanderStepLimit = getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT);
+        navigation.creatureWork = getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_WORK);
+        navigation.playerWork = getConfig(CONFIG_UINT32_NAVIGATION_PLAYER_WORK);
+        navigation.queryLogUs = getConfig(CONFIG_UINT32_NAVIGATION_QUERY_LOG_US);
+        navigation.queryLogIncomplete = getConfig(CONFIG_BOOL_NAVIGATION_QUERY_LOG_INCOMPLETE);
+        navigation.logsDir = navLogsDir;
+        sNavGridMgr.Reconfigure(navigation);
+    }
     if (sNavGridMgr.IsActive())
-        sLog.outString("Navigation: the navigation grid (%snavgrid), %s decode cache of %u blocks, creature search limit %u, wander step limit %.2f.",
+        sLog.outString("Navigation: the navigation grid (%snavgrid), %s decode cache of %u blocks, creature search limit %u, work limits %u (creatures)"
+            " and %u (players), wander step limit %.2f%s.",
             m_dataPath.c_str(), getConfig(CONFIG_UINT32_NAVIGATION_CACHE_MODE) ? "one shared" : "a per-thread", getConfig(CONFIG_UINT32_NAVIGATION_CACHE_BLOCKS),
-            getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT), getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT));
+            getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT), getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_WORK), getConfig(CONFIG_UINT32_NAVIGATION_PLAYER_WORK),
+            getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT), sNavGridMgr.QueryLogOn() ? ", queries logged in navquery.log" : "");
     else
         sLog.outString("Navigation: Detour (mmaps).");
 

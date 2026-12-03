@@ -4,6 +4,7 @@
 #pragma once
 #include "NavGridMap.h"
 #include <algorithm>
+#include <chrono>
 
 namespace NavGrid
 {
@@ -48,6 +49,9 @@ struct Limits
     int retry = 16384;     // pieces of the second, greedier search when the first ran out (0: none)
 };
 
+// The steps of a query whose time a query with timing on records (Searcher::timing).
+enum QueryStep { T_LOCATE, T_NEAR, T_STRAIGHT, T_COARSE, T_PIECE, T_FUNNEL, T_EMIT, T_REPAIR, T_MAX };
+
 struct SearchStats
 {
     long losSteps = 0, losCalls = 0, pieceNodes = 0, pieceExpanded = 0, cellNodes = 0, cellExpanded = 0, repairs = 0;
@@ -56,6 +60,11 @@ struct SearchStats
     bool coarseFound = false, coarseLimit = false, nearSearch = false, nearFound = false, nearRejected = false, truncated = false;
     bool pointsCut = false;
     int corridor = 0, corners = 0;
+    long localRepairs = 0, nearCells = 0, links = 0;
+    bool workLimited = false;  // the work limit stopped a step of the query
+    bool workCut = false;      // the work limit cut the path's points
+    long work = 0;             // the query's work, in units (Searcher::W_*)
+    long ns[T_MAX] = {};       // time per step, with timing on
 };
 
 enum PathKind { PK_NORMAL = 1, PK_INCOMPLETE = 4, PK_NOPATH = 8 };
@@ -158,6 +167,28 @@ public:
     float stepLimit = 0;          // the wander step rule: the largest rise onto a model level, yd (0: off)
     int unreachableLimit = 256;   // node limit when the end lies in another component and nothing of the start's is near it
     int cellLimit = 65536;
+    // The work limit of the whole query, in work units (0: none). Every step counts its work against it: locating the
+    // ends, the nearest reachable spot, the coarse search, the piece searches, the cell searches of a repair, the
+    // funnel and the walks that place the points. A search step that reaches the limit stops as at its own limit (the
+    // path then ends incomplete toward the end); placing the points may go on to 1.25 times the limit, beyond which
+    // the path is cut there and incomplete. So a query's work is at most 1.25 times the limit plus one step's
+    // largest unit, and its time at most that times the slowest unit's time.
+    long workLimit = 0;
+    bool timing = false;          // record the time of each step in st.ns
+    // the work units (about 50 ns each, measured): an expansion of a coarse node or a piece (plus one per link it
+    // reads), a cell expansion of the cell search, a cell walked, a cell examined when locating or looking for the
+    // nearest reachable spot, a funnel portal, a point, a block decoded into the cache
+    static constexpr long W_EXPAND = 2, W_LINK = 1, W_CELL = 8, W_STEP = 1, W_SCAN = 1, W_PORTAL = 1, W_POINT = 1, W_DECODE = 40;
+    // the query's work so far, its blocks decoded included
+    long workNow() const { return st.work + W_DECODE * (m->cache.decodes + m->cache.heightDecodes - decodes0_); }
+    bool overSearch() const { return workLimit > 0 && workNow() > workLimit; }
+    bool overEmit() const { return workLimit > 0 && workNow() > workLimit + workLimit / 4; }
+    // folds the blocks decoded so far into st.work
+    void foldDecodes()
+    {
+        st.work = workNow();
+        decodes0_ = m->cache.decodes + m->cache.heightDecodes;
+    }
 
     SearchStats st;
     std::vector<V3> points;
@@ -183,7 +214,27 @@ public:
         stepLimit = 0;
         unreachableLimit = 256;
         cellLimit = 65536;
+        workLimit = 0;
+        timing = false;
     }
+
+    // the time of one step, added to st.ns[step] when timing is on
+    struct StepTimer
+    {
+        Searcher& s;
+        QueryStep step;
+        std::chrono::steady_clock::time_point t0;
+        StepTimer(Searcher& se, QueryStep st_) : s(se), step(st_)
+        {
+            if (s.timing)
+                t0 = std::chrono::steady_clock::now();
+        }
+        ~StepTimer()
+        {
+            if (s.timing)
+                s.st.ns[step] += (long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        }
+    };
 
     // ---------------------------------------------------------------- start and end
     // The level nearest to p within FindWalkPoly's box (5 yd across, zSearch up and down) that f allows (and of
@@ -212,6 +263,7 @@ public:
                     const float across = (float)(hypot(qx - X, qz - Z) * CELL);
                     if (across > bd || across > 5.0f)
                         continue;
+                    st.work += W_SCAN;
                     CellRef c = m->cell(gx, gz);
                     if (!c.n)
                         continue;
@@ -263,11 +315,12 @@ public:
         const double blockYd = BLOCK * CELL;
         const int R = (int)ceil(NEAR_RADIUS / blockYd);
         float bd = 1e30f;
-        for (int r = 0; r <= R; ++r)
+        bool stop = false;
+        for (int r = 0; r <= R && !stop; ++r)
         {
             if (r > 0 && (r - 1) * blockYd > bd)
                 break;
-            for (int dz = -r; dz <= r; ++dz)
+            for (int dz = -r; dz <= r && !stop; ++dz)
                 for (int dx = -r; dx <= r; ++dx)
                 {
                     if (std::max(abs(dx), abs(dz)) != r)
@@ -275,6 +328,13 @@ public:
                     const int bx = cbx + dx, bz = cbz + dz;
                     if (bx < 0 || bz < 0)
                         continue;
+                    if (overSearch())
+                    {
+                        // the work limit: the nearest spot found so far
+                        st.workLimited = true;
+                        stop = true;
+                        break;
+                    }
                     // the block's square, in cells
                     const double qx = std::min(std::max(X, (double)(bx * BLOCK)), (double)(bx * BLOCK + BLOCK)),
                                  qz = std::min(std::max(Z, (double)(bz * BLOCK)), (double)(bz * BLOCK + BLOCK));
@@ -285,7 +345,8 @@ public:
                     if (!t)
                         continue;
                     const BlockEntry* be = t->entry((bx % BLOCKS) + (bz % BLOCKS) * BLOCKS);
-                    if (!be || !blockHolds(t, be, want, second))
+                    st.work += W_SCAN;
+                    if (!be || !blockHolds(t, be, want, second, st.work))
                         continue;
                     for (int j = 0; j < BLOCK; ++j)
                         for (int i = 0; i < BLOCK; ++i)
@@ -295,6 +356,8 @@ public:
                             const float across = (float)(hypot(cx - X, cz - Z) * CELL);
                             if (across > bd || across > NEAR_RADIUS)
                                 continue;
+                            st.work += W_SCAN;
+                            st.nearCells++;
                             CellRef c = m->cell(gx, gz);
                             for (int k = 0; k < c.n; ++k)
                             {
@@ -324,7 +387,7 @@ public:
     }
 
     // a block holds a level of component want: one of its pieces is of it
-    static bool blockHolds(const TileB* t, const BlockEntry* be, uint32_t want, bool second)
+    static bool blockHolds(const TileB* t, const BlockEntry* be, uint32_t want, bool second, long& work)
     {
         if (be->single())
             return View::compOfPiece(t, be->ref, second) == want;
@@ -332,6 +395,7 @@ public:
         uint16_t cnt;
         memcpy(&cnt, L, 2);
         const bool u16 = t->h.flags & 1;
+        work += cnt;
         for (int i = 0; i < cnt; ++i)
         {
             uint32_t id;
@@ -383,6 +447,14 @@ public:
         for (int s = 0; s < maxSteps && (gx != gx1 || gz != gz1); ++s)
         {
             st.losSteps++;
+            st.work += W_STEP;
+            if (overEmit())
+            {
+                // the work limit's hard end: the walk stops as if blocked
+                st.workLimited = true;
+                failT = 0.0f;
+                return false;
+            }
             const double eps = 1e-9;
             int nk;
             double tEnter;
@@ -478,9 +550,11 @@ public:
         fltAll = flt.all();
         st = SearchStats();
         m->beginQuery();
+        decodes0_ = m->cache.decodes + m->cache.heightDecodes;
         const Loc a = locate(p, startFilter, zSearch);
         if (!a.ok() || dist <= 0)
         {
+            foldDecodes();
             m->endQuery();
             return false;
         }
@@ -514,6 +588,7 @@ public:
                 line->push_back({ (float)((pz - GOFF) * CELL), (float)((px - GOFF) * CELL), m->height(v[si].GX, v[si].GZ, v[si].k) });
             }
         }
+        foldDecodes();
         m->endQuery();
         return true;
     }
@@ -603,8 +678,15 @@ public:
             const int ci = heapPop();
             if (pn[ci].closed)
                 continue;
+            if (overSearch())
+            {
+                st.workLimited = true;
+                st.pieceLimit = true;
+                break;
+            }
             pn[ci].closed = true;
             st.pieceExpanded++;
+            st.work += W_EXPAND;
             if (pn[ci].key == ekey)
             {
                 found = true;
@@ -612,6 +694,8 @@ public:
             }
             const PNode cur = pn[ci];
             md.nodeLinks(cur.key, [&](const NodeLink& l) {
+                st.work += W_LINK;
+                st.links++;
                 if (!fltAll && !flt.maskAny(md.pieceGroup(l.key)))
                     return;
                 if (useAllowed && allowed.find(md.coarseOf(l.key)) < 0)
@@ -769,8 +853,15 @@ public:
             cheap.pop_back();
             if (co[ci].closed)
                 continue;
+            if (overSearch())
+            {
+                st.workLimited = true;
+                st.coarseLimit = true;
+                break;
+            }
             co[ci].closed = true;
             st.coarseExpanded++;
+            st.work += W_EXPAND;
             if (co[ci].key == ce)
             {
                 goal = ci;
@@ -778,6 +869,8 @@ public:
             }
             const CoNode cur = co[ci];
             md.coarseLinks(cur.key, [&](int64_t nk, const NodeLink& l) {
+                st.work += W_LINK;
+                st.links++;
                 const CoarseRec* r = md.coarseRec(nk);
                 if (!r || (!fltAll && !flt.maskAny(r->group)))
                     return;
@@ -841,6 +934,7 @@ public:
             if (allowed.find(co[i].key) < 0)
                 allowed.put(co[i].key, na++);
             md.coarseLinks(co[i].key, [&](int64_t nk, const NodeLink&) {
+                st.work += W_LINK;
                 if (allowed.find(nk) < 0 && na < 1500)
                     allowed.put(nk, na++);
             });
@@ -907,8 +1001,15 @@ public:
             const int ci = heapPop();
             if (cn[ci].closed)
                 continue;
+            if (overSearch())
+            {
+                st.workLimited = true;
+                st.cellLimit = true;
+                break;
+            }
             cn[ci].closed = true;
             st.cellExpanded++;
+            st.work += W_CELL;
             const CNode cur = cn[ci];
             if (cur.GX == b.GX && cur.GZ == b.GZ && cur.k == b.k)
             {
@@ -1084,6 +1185,7 @@ public:
             int64_t q, sq;           // the nodes entered and left (levels found when the corner is used)
         };
         std::vector<Portal> P;
+        st.work += W_PORTAL * (long)path.size();
         for (size_t i = 1; i < path.size(); ++i)
         {
             const PNode& N = pn[path[i]];
@@ -1200,6 +1302,7 @@ public:
     bool cut = false;    // maxLength or maxPoints ended the points
     void push(float X, float Z, float h)
     {
+        st.work += W_POINT;
         const V3 p{ (float)((Z - GOFF) * CELL), (float)((X - GOFF) * CELL), h };
         if (!points.empty())
             emitted += hypotf(p.x - points.back().x, p.y - points.back().y);
@@ -1257,6 +1360,13 @@ public:
         std::vector<Step> cells;
         for (size_t i = 1; i < corners.size() && !cut; ++i)
         {
+            if (overEmit())
+            {
+                // the work limit: the path ends at the points placed so far
+                st.workCut = true;
+                cut = true;
+                break;
+            }
             cells.clear();
             const Loc from = corners[i - 1].depart();
             if (corners[i].jump)
@@ -1277,6 +1387,12 @@ public:
             }
             if (!walk(from, corners[i].X, corners[i].Z, corners[i].GX, corners[i].GZ, corners[i].k, &cells))
             {
+                if (overEmit())
+                {
+                    st.workCut = true;
+                    cut = true;
+                    break;
+                }
                 // only a restricted filter can stop a funnel segment (a piece holding levels it excludes): repair the
                 // segment alone with a cell search in a box around it, pulled straight
                 if (fltAll || !localRepair(from, corners[i], i == 1))
@@ -1291,6 +1407,7 @@ public:
     bool localRepair(const Loc& a, const Loc& b, bool first)
     {
         ++localRepairs;
+        st.localRepairs++;
         const int M = (int)(16.0 / CELL);
         boxOn = true;
         bx0 = std::min(a.GX, b.GX) - M;
@@ -1318,7 +1435,15 @@ public:
         {
             w.clear();
             if (!walk(cs[i - 1], cs[i].X, cs[i].Z, cs[i].GX, cs[i].GZ, cs[i].k, &w))
+            {
+                if (overEmit())
+                {
+                    st.workCut = true;
+                    cut = true;
+                    return true;
+                }
                 return false;
+            }
             addPoints(w, cs[i - 1], cs[i], first && i == 1);
         }
         return true;
@@ -1340,6 +1465,8 @@ public:
         startDist = endDist = 0;
         to_ = to;
         m->beginQuery();
+        decodes0_ = m->cache.decodes + m->cache.heightDecodes;
+        StepTimer tm(*this, T_LOCATE);
         s_ = locate(from, flt, 10.0f, NO_COMP, &startDist);
         if (liveEnd)
         {
@@ -1378,6 +1505,7 @@ public:
         {
             st.unreachable = true;
             kind = PK_INCOMPLETE;
+            StepTimer tm(*this, T_NEAR);
             Loc e2 = locate(to_, flt, 10.0f, cs);
             if (!e2.ok())
             {
@@ -1399,7 +1527,8 @@ public:
             // the way to the nearest reachable spot: complete and without a long detour, else the search toward the
             // end itself with the small limit
             const float straight = hypotf(e.X - s.X, e.Z - s.Z) * (float)CELL;
-            if (!reachedGoal || cornerLength > NEAR_FACTOR * straight + NEAR_EXTRA)
+            // (when the work limit stopped the way there, its points stand: there is no work left for another search)
+            if ((!reachedGoal || cornerLength > NEAR_FACTOR * straight + NEAR_EXTRA) && !(overSearch() && points.size() >= 2))
             {
                 st.nearRejected = true;
                 points.clear();
@@ -1420,13 +1549,25 @@ public:
     {
         reachedGoal = false;
         std::vector<Step> cells;
-        if (walk(s, e.X, e.Z, e.GX, e.GZ, e.k, &cells))
+        bool straightOk;
         {
+            StepTimer tm(*this, T_STRAIGHT);
+            straightOk = walk(s, e.X, e.Z, e.GX, e.GZ, e.k, &cells);
+        }
+        if (straightOk)
+        {
+            StepTimer tm(*this, T_EMIT);
             st.straight = true;
             stepNow = pointStep;
             cornerLength = hypotf(e.X - s.X, e.Z - s.Z) * (float)CELL;
             addPoints(cells, s, e, true);
             reachedGoal = true;
+            return;
+        }
+        if (overEmit())
+        {
+            // the work limit ended the straight walk (a walk longer than the limit allows): no path
+            kind = PK_INCOMPLETE;
             return;
         }
         if (stepLimit > 0)
@@ -1440,14 +1581,19 @@ public:
         {
             const CellRef cs0 = m->cell(s.GX, s.GZ), ce0 = m->cell(e.GX, e.GZ);
             const int64_t ks = m->map.coarseOf(View::pieceKeyOf(cs0, s.k)), ke = m->map.coarseOf(View::pieceKeyOf(ce0, e.k));
-            useAllowed = ks != ke && !st.unreachable && coarseSearch(s, e, ks, ke);
+            {
+                StepTimer tm(*this, T_COARSE);
+                useAllowed = ks != ke && !st.unreachable && coarseSearch(s, e, ks, ke);
+            }
+            StepTimer tm(*this, T_PIECE);
             // inside the coarse corridor the search is bounded by the corridor's pieces, not by the piece limit
             const int l0 = limitNow;
             if (useAllowed)
                 limitNow = lim.corridor;
             last = pieceSearch(s, e, found);
             limitNow = l0;
-            if (useAllowed && !found)
+            // (when the work limit stopped the corridor's search, its best node stands)
+            if (useAllowed && !found && !overSearch())
             {
                 // the corridor of the coarse level did not hold the way (a filter, or a coarse node joined only
                 // through another cluster): the whole search
@@ -1458,8 +1604,9 @@ public:
             }
             useAllowed = false;
         }
-        if (!found && st.pieceLimit && !st.unreachable && lim.retry > 0 && !st.coarseFound)
+        if (!found && st.pieceLimit && !st.unreachable && lim.retry > 0 && !st.coarseFound && !overSearch())
         {
+            StepTimer tm(*this, T_PIECE);
             // the end is in the start's component, so a path exists: search again, greedier and further (the bound
             // of this second search is lim.retry nodes)
             const float w0 = hWeight;
@@ -1499,6 +1646,7 @@ public:
         std::vector<Loc> corners;
         bool fok = true;
         {
+            StepTimer tm(*this, T_FUNNEL);
             std::vector<int> seg;
             std::vector<Loc> part;
             Loc segStart = s;
@@ -1532,13 +1680,22 @@ public:
         if (fok)
         {
             st.corners = (int)corners.size();
+            StepTimer tm(*this, T_EMIT);
             if (emitCorners(corners))
             {
-                reachedGoal = found;
+                reachedGoal = found && !st.workCut;
                 return;
             }
         }
+        if (overSearch() && points.size() >= 2)
+        {
+            // the work limit leaves no room for the repair: the path ends at the points placed so far
+            st.workCut = true;
+            cut = true;
+            return;
+        }
         // by construction not reached: count it, then the cell A* in the corridor
+        StepTimer tm(*this, T_REPAIR);
         ++constructionErrors;
         st.repairs++;
         points.clear();
@@ -1594,8 +1751,11 @@ public:
 
     void finish()
     {
+        foldDecodes();
         if (cut)
             st.truncated = true;
+        if (st.workCut || (st.workLimited && kind == PK_NORMAL && !reachedGoal))
+            kind = PK_INCOMPLETE;
         length = 0;
         for (size_t i = 1; i < points.size(); ++i)
         {
@@ -1609,6 +1769,7 @@ private:
     static constexpr float RETRY_WEIGHT = 2.0f;
     float hWeight = 1.0f;   // the piece search's heuristic weight (the second search raises it)
     int limitNow = 4096;
+    long decodes0_ = 0;  // the cache's decodes when the query began
     bool fltAll = true;
     bool useAllowed = false;
     Loc s_, e_;

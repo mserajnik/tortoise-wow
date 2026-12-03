@@ -15,11 +15,12 @@ namespace NavStats
 {
     enum Query
     {
-        Q_PATH_CREATURE,   // PathInfo::calculate for a creature (pets included)
+        Q_PATH_CREATURE,   // PathInfo::calculate for a creature
         Q_PATH_PLAYER,     // PathInfo::calculate for a player (bots included)
         Q_PATH_REUSED,     // PathInfo::calculate that returned Detour's precalculated path (counted here instead)
         Q_WALK_HIT,        // Map::GetWalkHitPosition
         Q_WALK_RANDOM,     // Map::GetWalkRandomPosition
+        Q_PATH_PET,        // PathInfo::calculate for a pet (counted here instead of Q_PATH_CREATURE)
         Q_MAX
     };
 

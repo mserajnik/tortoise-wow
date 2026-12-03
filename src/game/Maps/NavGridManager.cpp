@@ -87,15 +87,40 @@ NavGridManager& NavGridManager::Instance()
 void NavGridManager::Configure(NavGridSettings const& settings)
 {
     m_settings = settings;
-    Reconfigure(settings.creatureLimit, settings.wanderStepLimit);
+    Reconfigure(settings);
     if (m_settings.enabled && m_settings.cacheMode == 1)
         m_shared.reset(new NavGrid::SharedCache(m_settings.cacheBlocks));
 }
 
-void NavGridManager::Reconfigure(uint32 creatureLimit, float wanderStepLimit)
+void NavGridManager::Reconfigure(NavGridSettings const& settings)
 {
-    m_creatureLimit.store(creatureLimit, std::memory_order_relaxed);
-    m_wanderStepLimit.store(wanderStepLimit, std::memory_order_relaxed);
+    m_creatureLimit.store(settings.creatureLimit, std::memory_order_relaxed);
+    m_wanderStepLimit.store(settings.wanderStepLimit, std::memory_order_relaxed);
+    m_creatureWork.store(settings.creatureWork, std::memory_order_relaxed);
+    m_playerWork.store(settings.playerWork, std::memory_order_relaxed);
+    m_queryLogUs.store(settings.queryLogUs, std::memory_order_relaxed);
+    m_queryLogIncomplete.store(settings.queryLogIncomplete, std::memory_order_relaxed);
+    bool const logOn = settings.queryLogUs || settings.queryLogIncomplete;
+    {
+        std::lock_guard<std::mutex> lock(m_logLock);
+        if (logOn && !m_log)
+            m_log = fopen((settings.logsDir + "navquery.log").c_str(), "a");
+        m_queryLogOn.store(logOn && m_log, std::memory_order_relaxed);
+    }
+}
+
+void NavGridManager::LogQuery(char const* line)
+{
+    std::lock_guard<std::mutex> lock(m_logLock);
+    if (!m_log)
+        return;
+    fputs(line, m_log);
+    uint32 const now = WorldTimer::getMSTime();
+    if (WorldTimer::getMSTimeDiff(m_logFlushed, now) >= 1000)
+    {
+        fflush(m_log);
+        m_logFlushed = now;
+    }
 }
 
 NavGrid::MapData const* NavGridManager::Load(uint32 id, bool model)
@@ -219,6 +244,11 @@ void NavGridManager::Record(NavGrid::Searcher const& search, bool capped, uint64
         ++m_stats.capped;
     if (search.st.repairs)
         ++m_stats.repairs;
+    if (search.st.localRepairs)
+        m_stats.localRepairs += uint64(search.st.localRepairs);
+    if (search.st.workLimited || search.st.workCut)
+        ++m_stats.workLimited;
+    m_stats.work += uint64(search.st.work);
     m_stats.decodes += uint64(decodes);
     m_stats.lookups += uint64(lookups);
     m_stats.nanoseconds += nanoseconds;

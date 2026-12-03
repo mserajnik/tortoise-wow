@@ -232,6 +232,29 @@ Navigation.CacheBlocks = 32768
 
 Navigation.CreatureSearchLimit = 4096
 
+# Navigation.CreatureWorkLimit, Navigation.PlayerWorkLimit. The work one path search (or walk query) may do, counted
+#     across all of its steps (locating the ends, the nearest reachable spot, the coarse and piece searches, a repair's
+#     cell search, the funnel and the points), in units of about 50 ns: a node or piece expansion 2 and 1 per link it
+#     reads, a cell expansion 8, a cell walked or examined 1, a block decoded 40. A search step that reaches the limit
+#     stops there and the path ends incomplete toward the target; placing the points may use a quarter more. The
+#     creature limit covers creatures, pets and walk queries, the player limit players and bots; GM commands are not
+#     limited. 0 = no limit.
+#     Default: 60000 for both (creatures: 1.12 times the most work a return home of 400 yd took whose path Detour also
+#     completes; players and bots: 1.18 times the most work a logged bot query took whose path Detour also completes,
+#     so every such path stays complete)
+
+Navigation.CreatureWorkLimit = 60000
+Navigation.PlayerWorkLimit = 60000
+
+# Navigation.QueryLog, Navigation.QueryLogIncomplete. Write one line per path search to navquery.log in the logs
+#     folder: every search of at least QueryLog microseconds or with a repair, and with QueryLogIncomplete every
+#     player's or bot's search that does not reach its end (the start, end, filter, limits, result, work per step,
+#     time per step, wall and thread CPU time). For measurements only. 0 turns them off.
+#     Default: 0, 0
+
+Navigation.QueryLog = 0
+Navigation.QueryLogIncomplete = 0
+
 # Navigation.WanderStepLimit. The largest rise onto a model (furniture, objects) a wandering creature steps up, yd.
 #     0 = off: wandering creatures follow the client's step rule like every other move (default)
 

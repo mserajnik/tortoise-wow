@@ -28,6 +28,7 @@
 
 #include <array>
 #include <chrono>
+#include <ctime>
 #include <tuple>
 
 #include "Detour/Include/DetourCommon.h"
@@ -77,7 +78,8 @@ bool PathInfo::calculate(float destX, float destY, float destZ, bool forceDest, 
 
 bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, bool offsets)
 {
-    NavStats::QueryTimer statsTimer(m_sourceUnit->GetTypeId() == TYPEID_PLAYER ? NavStats::Q_PATH_PLAYER : NavStats::Q_PATH_CREATURE);
+    NavStats::QueryTimer statsTimer(m_sourceUnit->GetTypeId() == TYPEID_PLAYER ? NavStats::Q_PATH_PLAYER :
+        m_sourceUnit->IsPet() ? NavStats::Q_PATH_PET : NavStats::Q_PATH_CREATURE);
     if (sNavGridMgr.IsActive())
         return calculateNavGrid(start, dest, forceDest, offsets);
 
@@ -246,7 +248,10 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     if (m_wander)
         search.stepLimit = sNavGridMgr.WanderStepLimit();
     bool capped = false;
-    if (!m_uncapped && m_sourceUnit->GetTypeId() == TYPEID_UNIT)
+    bool const isCreature = m_sourceUnit->GetTypeId() == TYPEID_UNIT;
+    // the caller, for the work limit and the query log: C creature, P pet, B player or bot, G uncapped (GM command)
+    char const caller = m_uncapped ? 'G' : !isCreature ? 'B' : m_sourceUnit->IsPet() ? 'P' : 'C';
+    if (!m_uncapped && isCreature)
     {
         if (uint32 const cap = sNavGridMgr.CreatureLimit())
         {
@@ -254,7 +259,63 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
             search.lim.retry = 0;
             capped = true;
         }
+        search.workLimit = long(sNavGridMgr.CreatureWorkLimit());
     }
+    else if (!m_uncapped)
+        search.workLimit = long(sNavGridMgr.PlayerWorkLimit());
+    bool const logOn = sNavGridMgr.QueryLogOn();
+    search.timing = logOn;
+    auto const queryStart = std::chrono::steady_clock::now();
+    timespec cpu0{};
+    if (logOn)
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
+    // the query log's line for this query (navquery.log): when it took at least the threshold, needed a repair, or,
+    // with QueryLogIncomplete, is a player's or bot's query that does not reach its end
+    auto logQuery = [&](char const* result) {
+        if (!logOn)
+            return;
+        uint64 const wallNs = uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - queryStart).count());
+        bool const incomplete = caller == 'B' && (result || search.kind != NavGrid::PK_NORMAL || (m_type & (PATHFIND_INCOMPLETE | PATHFIND_NOPATH)));
+        uint32 const thresholdUs = sNavGridMgr.QueryLogUs();
+        if (!((thresholdUs && wallNs >= uint64(thresholdUs) * 1000) || search.st.repairs || (incomplete && sNavGridMgr.QueryLogIncomplete())))
+            return;
+        timespec cpu1{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1);
+        uint64 const cpuNs = uint64(cpu1.tv_sec - cpu0.tv_sec) * 1000000000ull + uint64(cpu1.tv_nsec) - uint64(cpu0.tv_nsec);
+        NavGrid::SearchStats const& st = search.st;
+        char flags[16];
+        int nf = 0;
+        if (st.straight) flags[nf++] = 'S';
+        if (st.unreachable) flags[nf++] = 'U';
+        if (st.nearFound) flags[nf++] = 'N';
+        if (st.nearRejected) flags[nf++] = 'n';
+        if (st.coarseFallback) flags[nf++] = 'F';
+        if (st.retried) flags[nf++] = 'T';
+        if (st.pieceLimit) flags[nf++] = 'R';
+        if (st.cellLimit) flags[nf++] = 'C';
+        if (st.coarseLimit) flags[nf++] = 'L';
+        if (st.workLimited) flags[nf++] = 'W';
+        if (st.workCut) flags[nf++] = 'X';
+        if (st.pointsCut) flags[nf++] = 'P';
+        if (!nf) flags[nf++] = '-';
+        flags[nf] = 0;
+        Unit* const unit = const_cast<Unit*>(m_sourceUnit);
+        char line[1024];
+        snprintf(line, sizeof(line),
+            "Q %llu %c %u %u %u %u %u %.2f %.2f %.2f %.2f %.2f %.2f inc=%u exc=%u einc=%u cap=%d wl=%ld ml=%.1f st=%d wd=%d"
+            " res=%s kind=%d type=%u np=%zu len=%.1f sd=%.2f ed=%.2f f=%s work=%ld co=%ld pe=%ld ce=%ld los=%ld links=%ld near=%ld"
+            " lrep=%ld rep=%ld corr=%d t=%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld wall=%llu cpu=%llu\n",
+            (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+            caller, m_sourceUnit->GetGUIDLow(), m_sourceUnit->GetEntry(), uint32(unit->GetMotionMaster()->GetCurrentMovementGeneratorType()),
+            m_sourceUnit->GetMapId(), m_sourceUnit->GetInstanceId(), startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z,
+            uint32(search.flt.include), uint32(search.flt.exclude), uint32(search.endInclude), capped ? search.lim.coarse : 0, search.workLimit,
+            search.maxLength, m_useStraightPath ? 1 : 0, m_wander ? 1 : 0, result ? result : "run", search.kind, uint32(m_type),
+            search.points.size(), search.length, search.startDist, search.endDist, flags, st.work, st.coarseExpanded, st.pieceExpanded,
+            st.cellExpanded, st.losSteps, st.links, st.nearCells, st.localRepairs, st.repairs, st.corridor,
+            st.ns[NavGrid::T_LOCATE], st.ns[NavGrid::T_NEAR], st.ns[NavGrid::T_STRAIGHT], st.ns[NavGrid::T_COARSE], st.ns[NavGrid::T_PIECE],
+            st.ns[NavGrid::T_FUNNEL], st.ns[NavGrid::T_EMIT], st.ns[NavGrid::T_REPAIR], (unsigned long long)wallNs, (unsigned long long)cpuNs);
+        sNavGridMgr.LogQuery(line);
+    };
 
     NavGrid::V3 const from = { startPos.x, startPos.y, startPos.z }, to = { endPos.x, endPos.y, endPos.z };
     if (!search.prepare(from, to))
@@ -268,6 +329,7 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
             m_type = m_sourceUnit->CanSwim() ? PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH) : PATHFIND_NOPATH;
         else
             m_type = (m_sourceUnit->GetTypeId() == TYPEID_UNIT && ((Creature*)m_sourceUnit)->CanFly()) ? PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH | PATHFIND_FLYPATH) : PATHFIND_NOPATH;
+        logQuery(noStart ? "nostart" : "noend");
         return;
     }
 
@@ -277,6 +339,7 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
         if (canSwimToDestination)
         {
             BuildUnderwaterPath();
+            logQuery("far-swim");
             return;
         }
 
@@ -312,8 +375,10 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     {
         BuildShortcut();
         m_type = PATHFIND_NOPATH;
+        logQuery("fewpoints");
         return;
     }
+    logQuery(nullptr);
 
     m_pathPoints.resize(search.points.size());
     for (size_t i = 0; i < search.points.size(); ++i)

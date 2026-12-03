@@ -3330,6 +3330,7 @@ bool Map::GetWalkHitPositionNavGrid(Transport* transport, float srcX, float srcY
     NavGrid::Searcher& search = sNavGridMgr.GetSearcher(*grid);
     search.flt.include = uint16(moveAllowedFlags);
     search.flt.exclude = NAV_STEEP_SLOPES;
+    search.workLimit = long(sNavGridMgr.CreatureWorkLimit());
     NavGrid::Filter startFilter = search.flt;
     if (locatedOnSteepSlope)
         startFilter.exclude = 0;
@@ -3389,6 +3390,7 @@ bool Map::GetWalkRandomPositionNavGrid(Transport* transport, float& x, float& y,
         NavGrid::Searcher& search = sNavGridMgr.GetSearcher(*grid);
         search.flt.include = uint16(moveAllowedFlags);
         search.flt.exclude = NAV_STEEP_SLOPES;
+        search.workLimit = long(sNavGridMgr.CreatureWorkLimit());
         if (wander)
             search.stepLimit = sNavGridMgr.WanderStepLimit();
         NavGrid::V3 end;

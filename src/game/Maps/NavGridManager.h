@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,6 +25,11 @@ struct NavGridSettings
     uint32 cacheBlocks = 32768;    // decoded blocks per thread, or in the shared cache
     uint32 creatureLimit = 0;      // coarse nodes of a search for a creature (0: no cap)
     float wanderStepLimit = 0.0f;  // the wander step rule's largest rise onto a model, yd (0: off)
+    uint32 creatureWork = 0;       // the work limit of a creature's query (pets included) and of a walk query (0: none)
+    uint32 playerWork = 0;         // the work limit of a player's or bot's query (0: none)
+    uint32 queryLogUs = 0;         // queries of at least this many microseconds go to navquery.log (0: none)
+    bool queryLogIncomplete = false;  // every player or bot query that does not reach its end goes there too
+    std::string logsDir;           // the folder of navquery.log
     bool verifyTiles = true;       // check every tile's crc32 and the links across tile edges when a map loads
     std::string gridPath;          // the data folder's navgrid/
     std::string mapsPath;          // the data folder's maps/
@@ -53,6 +59,9 @@ struct NavGridStats
     std::atomic<uint64> nearRejected{ 0 };  // whose nearest reachable spot needed too long a detour
     std::atomic<uint64> capped{ 0 };        // creature searches stopped by Navigation.CreatureSearchLimit
     std::atomic<uint64> repairs{ 0 };       // construction errors (the cell search after a funnel that failed)
+    std::atomic<uint64> localRepairs{ 0 };  // funnel segments a restricted filter stopped, repaired by a local cell search
+    std::atomic<uint64> workLimited{ 0 };   // queries the work limit stopped
+    std::atomic<uint64> work{ 0 };          // work units of all queries
     std::atomic<uint64> decodes{ 0 };       // blocks decoded
     std::atomic<uint64> lookups{ 0 };       // blocks looked up in the decode cache (the hits are lookups - decodes)
     std::atomic<uint64> nanoseconds{ 0 };   // time in the searches
@@ -67,11 +76,18 @@ class NavGridManager
         static NavGridManager& Instance();
 
         void Configure(NavGridSettings const& settings);
-        // the settings a reload may change: the creature cap and the wander step rule
-        void Reconfigure(uint32 creatureLimit, float wanderStepLimit);
+        // the settings a reload may change: the creature cap, the wander step rule, the work limits and the query log
+        void Reconfigure(NavGridSettings const& settings);
         NavGridSettings const& Settings() const { return m_settings; }
         uint32 CreatureLimit() const { return m_creatureLimit.load(std::memory_order_relaxed); }
         float WanderStepLimit() const { return m_wanderStepLimit.load(std::memory_order_relaxed); }
+        uint32 CreatureWorkLimit() const { return m_creatureWork.load(std::memory_order_relaxed); }
+        uint32 PlayerWorkLimit() const { return m_playerWork.load(std::memory_order_relaxed); }
+        // the query log (navquery.log): the threshold in microseconds (0: off unless incomplete player queries are logged)
+        uint32 QueryLogUs() const { return m_queryLogUs.load(std::memory_order_relaxed); }
+        bool QueryLogIncomplete() const { return m_queryLogIncomplete.load(std::memory_order_relaxed); }
+        bool QueryLogOn() const { return m_queryLogOn.load(std::memory_order_relaxed); }
+        void LogQuery(char const* line);
         bool IsActive() const { return m_settings.enabled; }
 
         // the map's grid, loaded on first use; null when it has none or it failed to load
@@ -103,6 +119,14 @@ class NavGridManager
         NavGridSettings m_settings;
         std::atomic<uint32> m_creatureLimit{ 0 };
         std::atomic<float> m_wanderStepLimit{ 0.0f };
+        std::atomic<uint32> m_creatureWork{ 0 };
+        std::atomic<uint32> m_playerWork{ 0 };
+        std::atomic<uint32> m_queryLogUs{ 0 };
+        std::atomic<bool> m_queryLogIncomplete{ false };
+        std::atomic<bool> m_queryLogOn{ false };
+        std::mutex m_logLock;
+        FILE* m_log = nullptr;
+        uint32 m_logFlushed = 0;
         std::atomic<uint32> m_nextUid{ 1 };
         mutable std::mutex m_loadLock;
         // map ids below 4096 are looked up without a lock
