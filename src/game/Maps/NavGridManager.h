@@ -54,6 +54,7 @@ struct NavGridStats
     std::atomic<uint64> capped{ 0 };        // creature searches stopped by Navigation.CreatureSearchLimit
     std::atomic<uint64> repairs{ 0 };       // construction errors (the cell search after a funnel that failed)
     std::atomic<uint64> decodes{ 0 };       // blocks decoded
+    std::atomic<uint64> lookups{ 0 };       // blocks looked up in the decode cache (the hits are lookups - decodes)
     std::atomic<uint64> nanoseconds{ 0 };   // time in the searches
     std::atomic<uint64> slowest{ 0 };       // the slowest search, ns
 };
@@ -87,8 +88,8 @@ class NavGridManager
         uint32 GetLoadedMapsCount() const;
         size_t GetLoadedBytes() const;
 
-        // counts a finished path search: its time and the blocks it decoded
-        void Record(NavGrid::Searcher const& search, bool capped, uint64 nanoseconds, long decodes);
+        // counts a finished path search: its time, the blocks it decoded and the blocks it looked up
+        void Record(NavGrid::Searcher const& search, bool capped, uint64 nanoseconds, long decodes, long lookups);
         NavGridStats const& GetStats() const { return m_stats; }
 
     private:

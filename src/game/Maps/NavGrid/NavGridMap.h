@@ -635,6 +635,7 @@ public:
     virtual void decodeHeightsOf(DecBlock* d) = 0;
     uint64_t generation = 1;
     long decodes = 0, heightDecodes = 0;
+    long lookups = 0;  // get() calls; lookups - decodes are the hits
 };
 
 inline void decodeBlock(const TileB* t, const BlockEntry* be, const uint8_t* pay, DecBlock& d)
@@ -665,6 +666,7 @@ public:
     size_t used() const { return used_; }
     DecBlock* get(const TileB* t, const BlockEntry* be, const uint8_t* pay, int64_t key) override
     {
+        ++lookups;
         size_t m = keys_.size() - 1, h = slot(key, m);
         while (keys_[h] != -1)
         {
@@ -780,6 +782,7 @@ public:
     void endQuery() override { release(); }
     DecBlock* get(const TileB* t, const BlockEntry* be, const uint8_t* pay, int64_t key) override
     {
+        ++lookups;
         const auto it = local_.find(key);
         if (it != local_.end())
             return it->second;

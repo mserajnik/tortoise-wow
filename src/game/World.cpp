@@ -74,6 +74,7 @@
 #include "CreatureGroups.h"
 #include "MoveMap.h"
 #include "NavGridManager.h"
+#include "NavStats.h"
 #include "SpellModMgr.h"
 #include "MovementBroadcaster.h"
 #include "HonorMgr.h"
@@ -804,6 +805,15 @@ void World::LoadConfigSettingsCommonPart(bool reload)
         setConfig(CONFIG_BOOL_NAVIGATION_DETOUR_FOR_MODULES, "Navigation.DetourForModules", false);
     setConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT, "Navigation.CreatureSearchLimit", 4096);
     setConfigMinMax(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT, "Navigation.WanderStepLimit", 0.0f, 0.0f, 10.0f);
+    setConfigMinMax(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL, "Navigation.StatsInterval", 0, 0, 3600);
+    {
+        std::string logsDir = sConfig.GetStringDefault("LogsDir", "");
+        if (!logsDir.empty() && logsDir.back() != '/' && logsDir.back() != '\\')
+            logsDir += '/';
+        NavStats::Configure(getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL), logsDir);
+        if (getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL))
+            sLog.outString("Navigation: timing counters every %u s in %snavstats.log.", getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL), logsDir.c_str());
+    }
     if (!reload)
     {
         NavGridSettings navigation;
@@ -2639,6 +2649,9 @@ void TotalMoneyCallback(QueryResult* result, uint32 money)
 void World::Update(uint32 diff)
 {
     XScopeStatTimer ScopeStatTimer(sPerfMonitor.WorldTick);
+    bool const navStats = NavStats::Enabled();
+    auto const navStatsStart = navStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    uint64 navStatsMapsNs = 0;
 
     ///- Update the different timers
     for (auto& timer : m_timers)
@@ -2697,6 +2710,7 @@ void World::Update(uint32 diff)
 
     ///- Update objects (maps, transport, creatures,...)
     uint32 updateMapSystemTime = WorldTimer::getMSTime();
+    auto const navStatsMapsStart = navStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     //TODO: find a better place for this
     if (!m_updateThreads)
     {
@@ -2749,6 +2763,8 @@ void World::Update(uint32 diff)
 #endif
 
     updateMapSystemTime = WorldTimer::getMSTimeDiffToNow(updateMapSystemTime);
+    if (navStats)
+        navStatsMapsNs = uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - navStatsMapsStart).count());
     if (getConfig(CONFIG_UINT32_PERFLOG_SLOW_MAPSYSTEM_UPDATE) && updateMapSystemTime > getConfig(CONFIG_UINT32_PERFLOG_SLOW_MAPSYSTEM_UPDATE))
         sLog.out(LOG_PERFORMANCE, "Update map system: %ums [%ums for async]", updateMapSystemTime, WorldTimer::getMSTimeDiffToNow(asyncWaitBegin));
 
@@ -2898,10 +2914,19 @@ void World::Update(uint32 diff)
     // before UpdateSessions, sMapMgr, sBattleGroundMgr and sLFTMgr had run, so every
     // module tick decided on the PREVIOUS tick's world -- a module may hold several
     // WorldScripts and was steering sixty crews on stale positions.
+    auto const navStatsHooksStart = navStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     ScriptRegistry<WorldScript>::ForEachEnabledHook(WORLDHOOK_ON_UPDATE, [&](WorldScript* script)
     {
         script->OnUpdate(diff);
     });
+
+    if (navStats)
+    {
+        auto const navStatsEnd = std::chrono::steady_clock::now();
+        NavStats::WorldTick(diff, uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(navStatsEnd - navStatsStart).count()), navStatsMapsNs,
+            uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(navStatsEnd - navStatsHooksStart).count()));
+    }
+    NavStats::Flush();
 }
 
 /// Send a packet to all players (except self if mentioned)

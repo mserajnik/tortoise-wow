@@ -45,6 +45,7 @@
 #include "Detour/Include/DetourNavMesh.h"
 #include "Detour/Include/DetourNavMeshQuery.h"
 #include "NavGridManager.h"
+#include "NavStats.h"
 #include "MoveMap.h"
 #include "SocialMgr.h"
 #include "Chat.h"
@@ -906,7 +907,15 @@ void Map::DoUpdate(uint32 maxDiff)
     _lastMapUpdate = now;
     if (HavePlayers())
         _lastPlayerLeftTime = now;
+    bool const stats = NavStats::Enabled();
+    auto const statsStart = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    m_statsWaitNs = 0;
     Update(diff);
+    if (stats)
+    {
+        uint64 const ns = uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - statsStart).count());
+        NavStats::MapTick(GetId(), GetInstanceId(), ns > m_statsWaitNs ? ns - m_statsWaitNs : 0, m_statsWaitNs);
+    }
 
     // track slowest map for performance statistics
     uint32 diff2 = WorldTimer::getMSTimeDiffToNow(now);
@@ -974,7 +983,15 @@ void Map::Update(uint32 t_diff)
     {
         additionnalWaitTime = WorldTimer::getMSTime();
         sMapMgr.MarkContinentUpdateFinished();
-        while (!sMapMgr.waitContinentUpdateFinishedUntil(start + std::chrono::milliseconds(sWorld.getConfig(CONFIG_UINT32_INTERVAL_MAPUPDATE))))
+        // the time spent waiting for the other continents is not this map's work (NavStats)
+        auto const waitFinished = [this](std::chrono::high_resolution_clock::time_point until)
+        {
+            auto const waitStart = std::chrono::steady_clock::now();
+            bool const finished = sMapMgr.waitContinentUpdateFinishedUntil(until);
+            m_statsWaitNs += uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count());
+            return finished;
+        };
+        while (!waitFinished(start + std::chrono::milliseconds(sWorld.getConfig(CONFIG_UINT32_INTERVAL_MAPUPDATE))))
         {
             start = std::chrono::high_resolution_clock::now();
             UpdateSessionsMovementAndSpellsIfNeeded();
@@ -3178,6 +3195,7 @@ bool Map::GetLosHitPosition(float srcX, float srcY, float srcZ, float& destX, fl
 
 bool Map::GetWalkHitPosition(Transport* transport, float srcX, float srcY, float srcZ, float& destX, float& destY, float& destZ, uint32 moveAllowedFlags, float zSearchDist, bool locatedOnSteepSlope) const
 {
+    NavStats::QueryTimer statsTimer(NavStats::Q_WALK_HIT);
     if (!MaNGOS::IsValidMapCoord(srcX, srcY, srcZ))
     {
         sLog.outError("Map::GetWalkHitPosition invalid source coordinates,"
@@ -3447,6 +3465,7 @@ bool Map::GetSwimRandomPosition(float& x, float& y, float& z, float radius, Grid
 
 bool Map::GetWalkRandomPosition(Transport* transport, float& x, float& y, float& z, float maxRadius, bool allowStraightPath, uint32 moveAllowedFlags, bool wander) const
 {
+    NavStats::QueryTimer statsTimer(NavStats::Q_WALK_RANDOM);
     ASSERT(MaNGOS::IsValidMapCoord(x, y, z));
 
     if (sNavGridMgr.IsActive())

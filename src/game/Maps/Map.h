@@ -742,6 +742,7 @@ class Map : public GridRefManager<NGridType>
         bool m_updateFinished = false;
         uint32 m_updateDiffMod;
         uint32 m_lastMvtSpellsUpdate = 0;
+        uint64 m_statsWaitNs = 0;  // this update's wait for the other continents (NavStats)
     private:
         time_t m_createTime; // time when map was created
         time_t i_gridExpiry;

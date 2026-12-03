@@ -18,6 +18,7 @@
 
 #include "MoveMap.h"
 #include "NavGridManager.h"
+#include "NavStats.h"
 #include "GridMap.h"
 #include "Creature.h"
 #include "PathFinder.h"
@@ -76,6 +77,7 @@ bool PathInfo::calculate(float destX, float destY, float destZ, bool forceDest, 
 
 bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, bool offsets)
 {
+    NavStats::QueryTimer statsTimer(m_sourceUnit->GetTypeId() == TYPEID_PLAYER ? NavStats::Q_PATH_PLAYER : NavStats::Q_PATH_CREATURE);
     if (sNavGridMgr.IsActive())
         return calculateNavGrid(start, dest, forceDest, offsets);
 
@@ -127,6 +129,7 @@ bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, boo
         // we are moving on precalculated path - enjoy the ride
         //DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ PathFinder::calculate:: precalculated path\n");
         m_pathPoints.erase(m_pathPoints.begin());
+        statsTimer.SetQuery(NavStats::Q_PATH_REUSED);
         return false;
     }
     else
@@ -292,10 +295,11 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     }
 
     long const decodes = search.m->cache.decodes;
+    long const lookups = search.m->cache.lookups;
     auto const started = std::chrono::steady_clock::now();
     search.run();
     sNavGridMgr.Record(search, capped, uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()),
-        search.m->cache.decodes - decodes);
+        search.m->cache.decodes - decodes, search.m->cache.lookups - lookups);
 
     // by now we know what type of path we can get (a path cut by setPathLengthLimit stays complete, one cut because
     // its corners need more than MAX_POINT_PATH_LENGTH points does not)

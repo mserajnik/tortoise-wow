@@ -204,7 +204,7 @@ NavGrid::Searcher& NavGridManager::GetSearcher(NavGrid::MapData const& grid)
     return searcher;
 }
 
-void NavGridManager::Record(NavGrid::Searcher const& search, bool capped, uint64 nanoseconds, long decodes)
+void NavGridManager::Record(NavGrid::Searcher const& search, bool capped, uint64 nanoseconds, long decodes, long lookups)
 {
     ++m_stats.queries;
     if (search.kind != NavGrid::PK_NORMAL)
@@ -220,6 +220,7 @@ void NavGridManager::Record(NavGrid::Searcher const& search, bool capped, uint64
     if (search.st.repairs)
         ++m_stats.repairs;
     m_stats.decodes += uint64(decodes);
+    m_stats.lookups += uint64(lookups);
     m_stats.nanoseconds += nanoseconds;
     uint64 slowest = m_stats.slowest.load(std::memory_order_relaxed);
     while (nanoseconds > slowest && !m_stats.slowest.compare_exchange_weak(slowest, nanoseconds))

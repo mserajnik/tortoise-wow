@@ -159,6 +159,7 @@ set (game_SRCS
     Maps/MapReference.cpp
     Maps/MoveMap.cpp
     Maps/NavGridManager.cpp
+    Maps/NavStats.cpp
     Maps/PathFinder.cpp
     Maps/ScriptCommands.cpp
     Maps/ZoneScript.cpp

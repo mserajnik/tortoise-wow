@@ -249,6 +249,13 @@ Navigation.VerifyTiles = 1
 
 Navigation.DetourForModules = 0
 
+# Navigation.StatsInterval. Seconds between the lines of timing counters in navstats.log in the logs folder: the work
+#     time of every map and world update, the time of every path search and walk query (both engines), the process's
+#     CPU time and memory, and the navigation grid's counters. For measurements only. 0 turns them off.
+#     Default: 0
+
+Navigation.StatsInterval = 0
+
 # Collision.Models.Unload. Free model when no one uses it anymore.
 
 Collision.Models.Unload = 1
