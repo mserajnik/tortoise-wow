@@ -78,6 +78,7 @@ enum MoveOptions
     MOVE_FORCE_DESTINATION   = 0x040,
     MOVE_EXCLUDE_STEEP_SLOPES= 0x080,
     MOVE_STRAIGHT_PATH       = 0x100,
+    MOVE_WANDER              = 0x200,   // a wandering creature's path (the navigation grid's wander step rule)
 };
 
 class MotionMaster : std::stack<MovementGenerator *>

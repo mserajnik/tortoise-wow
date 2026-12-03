@@ -73,6 +73,7 @@
 #include "CharacterDatabaseCache.h"
 #include "CreatureGroups.h"
 #include "MoveMap.h"
+#include "NavGridManager.h"
 #include "SpellModMgr.h"
 #include "MovementBroadcaster.h"
 #include "HonorMgr.h"
@@ -789,6 +790,41 @@ void World::LoadConfigSettingsCommonPart(bool reload)
     sLog.outString("VMap data directory: %svmaps.", m_dataPath.c_str());
     sLog.outString("VMap support included. LineOfSight: %i | getHeight: %i | indoorCheck: %i.", enableLOS, enableHeight, getConfig(CONFIG_BOOL_VMAP_INDOOR_CHECK) ? 1 : 0);
     sLog.outString("MMap pathfinding %sabled.", getConfig(CONFIG_BOOL_MMAP_ENABLED) ? "en" : "dis");
+
+    // the path engine and the decode cache are chosen at startup; the creature cap and the wander step rule reload
+    if (configNoReload(reload, CONFIG_UINT32_NAVIGATION_ENGINE, "Navigation.Engine", 0))
+        setConfigMinMax(CONFIG_UINT32_NAVIGATION_ENGINE, "Navigation.Engine", 0, 0, 1);
+    if (configNoReload(reload, CONFIG_UINT32_NAVIGATION_CACHE_MODE, "Navigation.CacheMode", 1))
+        setConfigMinMax(CONFIG_UINT32_NAVIGATION_CACHE_MODE, "Navigation.CacheMode", 1, 0, 1);
+    if (configNoReload(reload, CONFIG_UINT32_NAVIGATION_CACHE_BLOCKS, "Navigation.CacheBlocks", 32768))
+        setConfigMinMax(CONFIG_UINT32_NAVIGATION_CACHE_BLOCKS, "Navigation.CacheBlocks", 32768, 1024, 1048576);
+    if (configNoReload(reload, CONFIG_BOOL_NAVIGATION_VERIFY, "Navigation.VerifyTiles", true))
+        setConfig(CONFIG_BOOL_NAVIGATION_VERIFY, "Navigation.VerifyTiles", true);
+    if (configNoReload(reload, CONFIG_BOOL_NAVIGATION_DETOUR_FOR_MODULES, "Navigation.DetourForModules", false))
+        setConfig(CONFIG_BOOL_NAVIGATION_DETOUR_FOR_MODULES, "Navigation.DetourForModules", false);
+    setConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT, "Navigation.CreatureSearchLimit", 4096);
+    setConfigMinMax(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT, "Navigation.WanderStepLimit", 0.0f, 0.0f, 10.0f);
+    if (!reload)
+    {
+        NavGridSettings navigation;
+        navigation.enabled = getConfig(CONFIG_UINT32_NAVIGATION_ENGINE) == 1 && getConfig(CONFIG_BOOL_MMAP_ENABLED);
+        navigation.cacheMode = getConfig(CONFIG_UINT32_NAVIGATION_CACHE_MODE);
+        navigation.cacheBlocks = getConfig(CONFIG_UINT32_NAVIGATION_CACHE_BLOCKS);
+        navigation.creatureLimit = getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT);
+        navigation.wanderStepLimit = getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT);
+        navigation.verifyTiles = getConfig(CONFIG_BOOL_NAVIGATION_VERIFY);
+        navigation.gridPath = m_dataPath + "navgrid/";
+        navigation.mapsPath = m_dataPath + "maps/";
+        sNavGridMgr.Configure(navigation);
+    }
+    else
+        sNavGridMgr.Reconfigure(getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT), getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT));
+    if (sNavGridMgr.IsActive())
+        sLog.outString("Navigation: the navigation grid (%snavgrid), %s decode cache of %u blocks, creature search limit %u, wander step limit %.2f.",
+            m_dataPath.c_str(), getConfig(CONFIG_UINT32_NAVIGATION_CACHE_MODE) ? "one shared" : "a per-thread", getConfig(CONFIG_UINT32_NAVIGATION_CACHE_BLOCKS),
+            getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_LIMIT), getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT));
+    else
+        sLog.outString("Navigation: Detour (mmaps).");
 
     sLog.outString("Anticrash: 0x%x rearm after %u seconds.", getConfig(CONFIG_UINT32_ANTICRASH_OPTIONS), getConfig(CONFIG_UINT32_ANTICRASH_REARM_TIMER) / 1000);
     sLog.outString("Pathfinding: [%s]", getConfig(CONFIG_BOOL_MMAP_ENABLED) ? "Enabled" : "Disabled");

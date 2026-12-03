@@ -49,7 +49,8 @@
 #include "ObjectGuid.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
-#include "PathFinder.h"                                    
+#include "PathFinder.h"
+#include "NavGridManager.h"                                    
 #include "Pet.h"
 #include "Player.h"
 #include "ChatTranslator.hpp"
@@ -13687,6 +13688,58 @@ bool ChatHandler::HandleCharacterFillFlysCommand(char* args)
 
 bool ChatHandler::HandleMmapsNearCommand(char* args)
 {
+    if (sNavGridMgr.IsActive())
+    {
+        // a waypoint on every piece of the navigation grid (a rectangle of linked cells) without steep ground whose
+        // centre lies within dist across and 15 yd up or down
+        Player* player = GetSession()->GetPlayer();
+        NavGrid::MapData const* grid = sNavGridMgr.GetMap(player->GetMapId());
+        if (!grid)
+        {
+            PSendSysMessage("Navigation grid not loaded for current map.");
+            return true;
+        }
+
+        float dist = 0.0f;
+        if (!ExtractFloat(&args, dist))
+            return false;
+
+        NavGrid::Searcher& search = sNavGridMgr.GetSearcher(*grid);
+        NavGrid::Filter noSteep;
+        noSteep.exclude = NAV_STEEP_SLOPES;
+        int const X = NavGrid::toG(player->GetPositionY()), Z = NavGrid::toG(player->GetPositionX());
+        int const R = int(dist / NavGrid::CELL) + 1;
+        uint32 shown = 0;
+        search.m->beginQuery();
+        for (int tx = (X - R) / NavGrid::TILE_CELLS; tx <= (X + R) / NavGrid::TILE_CELLS; ++tx)
+        {
+            for (int tz = (Z - R) / NavGrid::TILE_CELLS; tz <= (Z + R) / NavGrid::TILE_CELLS; ++tz)
+            {
+                NavGrid::TileB const* tile = grid->tileAt(tx, tz);
+                if (!tile)
+                    continue;
+                for (uint32 p = 0; p < tile->h.nPieces && shown < 500; ++p)
+                {
+                    NavGrid::PieceRec const& rect = tile->pieces[p];
+                    int const gx = tx * NavGrid::TILE_CELLS + (rect.x0() + rect.x1()) / 2, gz = tz * NavGrid::TILE_CELLS + (rect.z0() + rect.z1()) / 2;
+                    if (std::abs(gx - X) > R || std::abs(gz - Z) > R || !noSteep.maskAny(rect.group()))
+                        continue;
+                    int const k = search.levelOfPiece(gx, gz, NavGrid::pieceKey(tx, tz, p));
+                    if (k < 0)
+                        continue;
+                    float const h = search.m->height(gx, gz, k);
+                    if (fabsf(h - player->GetPositionZ()) > 15.0f)
+                        continue;
+                    player->SummonCreature(VISUAL_WAYPOINT, float(NavGrid::fromG(gz + 0.5)), float(NavGrid::fromG(gx + 0.5)), h, 0, TEMPSUMMON_TIMED_DESPAWN, 30000, false, 0, nullptr, false);
+                    ++shown;
+                }
+            }
+        }
+        search.m->endQuery();
+        PSendSysMessage("%u pieces of the navigation grid shown.", shown);
+        return true;
+    }
+
     if (!MMAP::MMapFactory::createOrGetMMapManager()->GetNavMesh(GetSession()->GetPlayer()->GetMapId()))
     {
         PSendSysMessage("NavMesh not loaded for current map.");
@@ -13759,9 +13812,10 @@ bool ChatHandler::HandleFactionAtWarCommand(char* args)
 
 bool ChatHandler::HandleMmapsPathCommand(char* args)
 {
-    if (!MMAP::MMapFactory::createOrGetMMapManager()->GetNavMesh(GetSession()->GetPlayer()->GetMapId()))
+    if (sNavGridMgr.IsActive() ? !sNavGridMgr.GetMap(GetSession()->GetPlayer()->GetMapId())
+                               : !MMAP::MMapFactory::createOrGetMMapManager()->GetNavMesh(GetSession()->GetPlayer()->GetMapId()))
     {
-        PSendSysMessage("NavMesh not loaded for current map.");
+        PSendSysMessage(sNavGridMgr.IsActive() ? "Navigation grid not loaded for current map." : "NavMesh not loaded for current map.");
         return true;
     }
 
@@ -13793,12 +13847,14 @@ bool ChatHandler::HandleMmapsPathCommand(char* args)
 
     // path
     PathFinder path(target);
+    path.SetUncapped();
     path.setUseStrightPath(useStraightPath);
     bool result = path.calculate(x, y, z, false);
 
     Movement::PointsArray const& pointPath = path.getPath();
     PSendSysMessage("%s's path to %s:", target->GetName(), player->GetName());
-    PSendSysMessage("Building: %s", useStraightPath ? "StraightPath" : useRaycast ? "Raycast" : "SmoothPath");
+    PSendSysMessage("Building: %s (%s)", useStraightPath ? "StraightPath" : useRaycast ? "Raycast" : "SmoothPath",
+        sNavGridMgr.IsActive() ? "navigation grid" : "Detour");
     PSendSysMessage("Result: %s - Length: %zu - Type: %u", (result ? "true" : "false"), pointPath.size(), path.getPathType());
 
     G3D::Vector3 const& start = path.getStartPosition();

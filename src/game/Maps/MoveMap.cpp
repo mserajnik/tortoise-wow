@@ -21,6 +21,7 @@
 #include "VMapFactory.h"
 #include "MoveMap.h"
 #include "MoveMapSharedDefines.h"
+#include "NavGridManager.h"
 
 namespace MMAP
 {
@@ -66,6 +67,10 @@ bool MMapManager::loadMapData(uint32 mapId)
     rlock.unlock();
 
     if (!sWorld.getConfig(CONFIG_BOOL_MMAP_ENABLED))
+        return false;
+
+    // the navigation grid engine loads no Detour data, unless modules still call Detour themselves
+    if (sNavGridMgr.IsActive() && !sWorld.getConfig(CONFIG_BOOL_NAVIGATION_DETOUR_FOR_MODULES))
         return false;
 
     // load and init dtNavMesh - read parameters from file
@@ -353,6 +358,9 @@ bool MMapManager::loadGameObject(uint32 displayId)
     // we already have this map loaded?
     if (loadedModels.find(displayId) != loadedModels.end())
         return true;
+
+    if (sNavGridMgr.IsActive() && !sWorld.getConfig(CONFIG_BOOL_NAVIGATION_DETOUR_FOR_MODULES))
+        return false;
 
     // load and init dtNavMesh - read parameters from file
     uint32 pathLen = sWorld.GetDataPath().length() + strlen("mmaps/go%04i.mmap") + 1;

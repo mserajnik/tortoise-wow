@@ -17,6 +17,7 @@
  */
 
 #include "MoveMap.h"
+#include "NavGridManager.h"
 #include "GridMap.h"
 #include "Creature.h"
 #include "PathFinder.h"
@@ -47,7 +48,7 @@ auto NoMovementAreas = make_array<restricted_movement_t>(
 PathInfo::PathInfo(const Unit* owner) :
     m_polyLength(0), m_type(PATHFIND_BLANK), m_useStraightPath(false), m_forceDestination(false),
     m_pointPathLimit(MAX_POINT_PATH_LENGTH), m_transport(nullptr), m_sourceUnit(owner),
-    m_navMesh(nullptr), m_navMeshQuery(nullptr), m_targetAllowedFlags(0)
+    m_navMesh(nullptr), m_navMeshQuery(nullptr), m_targetAllowedFlags(0), m_uncapped(false), m_wander(false)
 {
     //DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ PathFinder::PathInfo for %u \n", m_sourceUnit->GetGUIDLow());
     createFilter();
@@ -74,6 +75,9 @@ bool PathInfo::calculate(float destX, float destY, float destZ, bool forceDest, 
 
 bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, bool offsets)
 {
+    if (sNavGridMgr.IsActive())
+        return calculateNavGrid(start, dest, forceDest, offsets);
+
     // A m_navMeshQuery object is not thread safe, but a same PathInfo can be shared between threads.
     // So need to get a new one.
     MMAP::MMapManager* mmap = MMAP::MMapFactory::createOrGetMMapManager();
@@ -129,32 +133,183 @@ bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, boo
         // target moved, so we need to update the poly path
         BuildPolyPath(start, dest);
 
-        if (m_type & PATHFIND_NOPATH)
+        if ((m_type & PATHFIND_NOPATH) && InNoMovementArea(m_sourceUnit))
         {
-            const Unit* owner = m_sourceUnit; // to pull into lambda without pulling in the full member.
-
-            bool ignoreMmaps = std::find_if(std::begin(NoMovementAreas), std::end(NoMovementAreas), [owner](const restricted_movement_t& t)
-                {
-                    const auto& [mapId, areaId, zoneId] = t;
-
-                    uint32 ownerZoneId = 0, ownerAreaId = 0;
-                    owner->GetZoneAndAreaId(ownerZoneId, ownerAreaId);
-
-                    if (owner->GetMapId() == mapId && ownerZoneId == zoneId && ownerAreaId == areaId)
-                        return true;
-
-                    return false;
-                }) != std::end(NoMovementAreas);
-
-            if (ignoreMmaps)
-            {
-                BuildShortcut();
-                m_type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
-                return true;
-            }
+            BuildShortcut();
+            m_type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+            return true;
         }
         return true;
     }
+}
+
+bool PathInfo::InNoMovementArea(Unit const* owner)
+{
+    return std::find_if(std::begin(NoMovementAreas), std::end(NoMovementAreas), [owner](const restricted_movement_t& t)
+        {
+            const auto& [mapId, areaId, zoneId] = t;
+
+            uint32 ownerZoneId = 0, ownerAreaId = 0;
+            owner->GetZoneAndAreaId(ownerZoneId, ownerAreaId);
+
+            if (owner->GetMapId() == mapId && ownerZoneId == zoneId && ownerAreaId == areaId)
+                return true;
+
+            return false;
+        }) != std::end(NoMovementAreas);
+}
+
+bool PathInfo::calculateNavGrid(Vector3 const& start, Vector3 dest, bool forceDest, bool offsets)
+{
+    NavGrid::MapData const* grid;
+    if (m_transport)
+    {
+        if (!offsets)
+            m_transport->CalculatePassengerOffset(dest.x, dest.y, dest.z);
+
+        grid = sNavGridMgr.GetModel(m_transport->GetDisplayId());
+    }
+    else
+        grid = sNavGridMgr.GetMap(m_sourceUnit->GetMapId());
+
+    m_pathPoints.clear();
+    m_polyLength = 0;
+    setEndPosition(dest);
+    setStartPosition(start);
+    m_forceDestination = forceDest;
+    m_type = PATHFIND_BLANK;
+
+    // a map (or a part of it) without grid data, as Detour's map without mmaps
+    if (!grid || m_sourceUnit->HasUnitState(UNIT_STAT_IGNORE_PATHFINDING) ||
+        (!m_transport && (!grid->hasTile(start.x, start.y) || !grid->hasTile(dest.x, dest.y))))
+    {
+        BuildShortcut();
+        m_type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+        return true;
+    }
+
+    BuildNavGridPath(start, dest, *grid);
+
+    if ((m_type & PATHFIND_NOPATH) && InNoMovementArea(m_sourceUnit))
+    {
+        BuildShortcut();
+        m_type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+    }
+    return true;
+}
+
+// BuildPolyPath and BuildPointPath on the navigation grid: the same unit checks, the start and the end located as
+// FindWalkPoly does (the end with the target's flags), the far-from-ground rule, and the path types as Detour gives
+// them. The points are the grid's feet heights plus 0.5 yd, at least every 4 yd.
+void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, NavGrid::MapData const& grid)
+{
+    bool const canSwimToDestination = m_sourceUnit->CanSwim() &&
+        m_sourceUnit->GetTerrain()->IsSwimmable(startPos.x, startPos.y, startPos.z) &&
+        m_sourceUnit->GetTerrain()->IsSwimmable(endPos.x, endPos.y, endPos.z);
+
+    // First case : easy flying / swimming
+    if (canSwimToDestination || m_sourceUnit->CanFly())
+    {
+        if (!m_sourceUnit->GetMap()->FindCollisionModel(startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z))
+        {
+            if (canSwimToDestination)
+                BuildUnderwaterPath();
+            else
+            {
+                BuildShortcut();
+                m_type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH | PATHFIND_FLYPATH);
+            }
+            return;
+        }
+        else if (m_sourceUnit->CanFly())
+            m_forceDestination = true;
+    }
+
+    NavGrid::Searcher& search = sNavGridMgr.GetSearcher(grid);
+    struct QueryEnd
+    {
+        NavGrid::Searcher& s;
+        ~QueryEnd() { s.m->endQuery(); }
+    } queryEnd{ search };
+    search.flt.include = m_filter.getIncludeFlags();
+    search.flt.exclude = m_filter.getExcludeFlags();
+    search.liveEnd = true;
+    search.endInclude = uint16(m_targetAllowedFlags);
+    search.maxPoints = MAX_POINT_PATH_LENGTH;
+    if (m_pointPathLimit < MAX_POINT_PATH_LENGTH)
+        search.maxLength = m_pointPathLimit * SMOOTH_PATH_STEP_SIZE;
+    search.cornersOnly = m_useStraightPath;
+    if (m_wander)
+        search.stepLimit = sNavGridMgr.WanderStepLimit();
+    if (!m_uncapped && m_sourceUnit->GetTypeId() == TYPEID_UNIT)
+    {
+        if (uint32 const cap = sNavGridMgr.CreatureLimit())
+        {
+            search.lim.coarse = int(cap);
+            search.lim.retry = 0;
+        }
+    }
+
+    NavGrid::V3 const from = { startPos.x, startPos.y, startPos.z }, to = { endPos.x, endPos.y, endPos.z };
+    if (!search.prepare(from, to))
+    {
+        // we have a hole in our grid
+        // make shortcut path and mark it as NOPATH ( with flying exception )
+        bool const noStart = !search.start().ok(), noEnd = !search.end().ok();
+        BuildShortcut();
+        if ((noStart && m_sourceUnit->GetTerrain()->IsSwimmable(startPos.x, startPos.y, startPos.z)) ||
+            (noEnd && m_sourceUnit->GetTerrain()->IsSwimmable(endPos.x, endPos.y, endPos.z)))
+            m_type = m_sourceUnit->CanSwim() ? PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH) : PATHFIND_NOPATH;
+        else
+            m_type = (m_sourceUnit->GetTypeId() == TYPEID_UNIT && ((Creature*)m_sourceUnit)->CanFly()) ? PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH | PATHFIND_FLYPATH) : PATHFIND_NOPATH;
+        return;
+    }
+
+    // we may need a better number here
+    if (search.startDist > 7.0f || search.endDist > 7.0f)
+    {
+        if (canSwimToDestination)
+        {
+            BuildUnderwaterPath();
+            return;
+        }
+
+        if (m_sourceUnit->CanFly())
+        {
+            BuildShortcut();
+            m_type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+            return;
+        }
+
+        NavGrid::V3 const end = search.pointOf(search.end());
+        setActualEndPosition(Vector3(end.x, end.y, end.z));
+
+        if (!(m_sourceUnit->CanSwim() && m_sourceUnit->GetTerrain()->IsSwimmable(m_actualEndPosition.x, m_actualEndPosition.y, m_actualEndPosition.z)))
+            m_type = PATHFIND_INCOMPLETE;
+    }
+
+    search.run();
+
+    // by now we know what type of path we can get (a path cut by setPathLengthLimit stays complete, one cut because
+    // its corners need more than MAX_POINT_PATH_LENGTH points does not)
+    if (search.kind == NavGrid::PK_NORMAL && !search.st.pointsCut && !(m_type & (PATHFIND_INCOMPLETE | PATHFIND_NOPATH)))
+        m_type = PATHFIND_NORMAL;
+    else
+        m_type = PATHFIND_INCOMPLETE;
+
+    if (search.points.size() < 2)
+    {
+        BuildShortcut();
+        m_type = PATHFIND_NOPATH;
+        return;
+    }
+
+    m_pathPoints.resize(search.points.size());
+    for (size_t i = 0; i < search.points.size(); ++i)
+        m_pathPoints[i] = Vector3(search.points[i].x, search.points[i].y, search.points[i].z + 0.5f);
+
+    setActualEndPosition(m_pathPoints.back());
+    ApplyForcedDestination();
 }
 
 dtPolyRef PathInfo::FindWalkPoly(dtNavMeshQuery const* query, float const* pointYZX, dtQueryFilter const& filter, float* closestPointYZX, float zSearchDist)
@@ -459,6 +614,13 @@ void PathInfo::BuildPointPath(const float *startPoint, const float *endPoint, fl
     // first point is always our current location - we need the next one
     setActualEndPosition(m_pathPoints[pointCount - 1]);
 
+    ApplyForcedDestination();
+
+    //DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ PathFinder::BuildPointPath path type %d size %d poly-size %d\n", m_type, pointCount, m_polyLength);
+}
+
+void PathInfo::ApplyForcedDestination()
+{
     // force the given destination, if needed
     bool forceDestination = (m_forceDestination && (!(m_type & PATHFIND_NORMAL) || !inRange(getEndPosition(), getActualEndPosition(), 1.0f, 1.0f)));
     if (forceDestination)
@@ -480,8 +642,6 @@ void PathInfo::BuildPointPath(const float *startPoint, const float *endPoint, fl
         if (m_sourceUnit->CanFly())
             m_type |= PATHFIND_FLYPATH;
     }
-
-    //DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ PathFinder::BuildPointPath path type %d size %d poly-size %d\n", m_type, pointCount, m_polyLength);
 }
 
 void PathInfo::BuildShortcut()

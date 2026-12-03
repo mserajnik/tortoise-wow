@@ -44,6 +44,7 @@
 #include "PathFinder.h"
 #include "Detour/Include/DetourNavMesh.h"
 #include "Detour/Include/DetourNavMeshQuery.h"
+#include "NavGridManager.h"
 #include "MoveMap.h"
 #include "SocialMgr.h"
 #include "Chat.h"
@@ -158,6 +159,10 @@ Map::Map(uint32 id, time_t expiry, uint32 InstanceId)
 
     //add reference for TerrainData object
     m_TerrainData->AddRef();
+
+    // the navigation grid of the map: loaded once and shared by its instances
+    if (sNavGridMgr.IsActive())
+        sNavGridMgr.GetMap(id);
 
     m_persistentState = sMapPersistentStateMgr.AddPersistentState(i_mapEntry, GetInstanceId(), 0, IsDungeon());
     m_persistentState->SetUsedByMapState(this);
@@ -3189,6 +3194,9 @@ bool Map::GetWalkHitPosition(Transport* transport, float srcX, float srcY, float
         return false;
     }
 
+    if (sNavGridMgr.IsActive())
+        return GetWalkHitPositionNavGrid(transport, srcX, srcY, srcZ, destX, destY, destZ, moveAllowedFlags, zSearchDist, locatedOnSteepSlope);
+
     MMAP::MMapManager* mmap = MMAP::MMapFactory::createOrGetMMapManager();
     const dtNavMeshQuery* m_navMeshQuery = transport ? mmap->GetModelNavMeshQuery(transport->GetDisplayId()) : mmap->GetNavMeshQuery(GetId());
     if (!m_navMeshQuery)
@@ -3280,6 +3288,127 @@ bool Map::GetWalkHitPosition(Transport* transport, float srcX, float srcY, float
     return true;
 }
 
+// GetWalkHitPosition on the navigation grid: the walk from the source toward the destination over the grid's links
+// (the start may stand on steep ground, the walk excludes it) until blocked, 0.5 yd before the block; every point of
+// the walk at most 4 yd apart is checked for dynamic objects, as Detour's polygon crossings are.
+bool Map::GetWalkHitPositionNavGrid(Transport* transport, float srcX, float srcY, float srcZ, float& destX, float& destY, float& destZ,
+    uint32 moveAllowedFlags, float zSearchDist, bool locatedOnSteepSlope) const
+{
+    NavGrid::MapData const* grid = transport ? sNavGridMgr.GetModel(transport->GetDisplayId()) : sNavGridMgr.GetMap(GetId());
+    if (!grid)
+    {
+        DETAIL_LOG("WalkHitPos: No navigation grid loaded !");
+        return false;
+    }
+
+    float point[3] = { srcX, srcY, srcZ };
+    float endPosition[3] = { destX, destY, destZ };
+    if (transport)
+    {
+        transport->CalculatePassengerOffset(point[0], point[1], point[2]);
+        transport->CalculatePassengerOffset(endPosition[0], endPosition[1], endPosition[2]);
+    }
+
+    NavGrid::Searcher& search = sNavGridMgr.GetSearcher(*grid);
+    search.flt.include = uint16(moveAllowedFlags);
+    search.flt.exclude = NAV_STEEP_SLOPES;
+    NavGrid::Filter startFilter = search.flt;
+    if (locatedOnSteepSlope)
+        startFilter.exclude = 0;
+    float const dx = endPosition[0] - point[0], dy = endPosition[1] - point[1];
+    float const dist = sqrtf(dx * dx + dy * dy);
+    float const wx = dist > 0.001f ? dx / dist : 1.0f, wy = dist > 0.001f ? dy / dist : 0.0f;
+    // as FindWalkPoly with zSearchDist: the start's level within 5 yd across and zSearchDist up and down
+    NavGrid::V3 const from = { point[0], point[1], point[2] };
+    NavGrid::V3 end;
+    std::vector<NavGrid::V3> line;
+    if (!search.ray(from, startFilter, wx, wy, std::max(dist, 0.01f), end, nullptr, &line, zSearchDist))
+    {
+        DETAIL_LOG("WalkHitPos: Start poly not found");
+        return false;
+    }
+
+    // Add 1y height, because navmesh height is not very precise.
+    Vector3 dstPos = Vector3(srcX, srcY, srcZ + 1.0f);
+    for (NavGrid::V3 const& p : line)
+    {
+        Vector3 startPos = dstPos;
+        dstPos = Vector3(p.x, p.y, p.z + 1.0f);
+        if (!transport && GetDynamicObjectHitPos(startPos, dstPos, dstPos, -0.1f))
+            break;
+    }
+    if (transport)
+        transport->CalculatePassengerPosition(dstPos.x, dstPos.y, dstPos.z);
+    destX = dstPos.x;
+    destY = dstPos.y;
+    destZ = dstPos.z;
+    if (!MaNGOS::IsValidMapCoord(destX, destY, destZ))
+        return false;
+
+    /// Finalize Z-position using vmaps (more accurate)
+    if (transport)
+        destZ += 0.5f;
+    else
+        destZ = GetHeight(destX, destY, destZ);
+    return true;
+}
+
+// GetWalkRandomPosition on the navigation grid: a random distance up to maxRadius in a uniformly random direction,
+// walked until blocked and stopped 0.5 yd before the block, without steep ground (with the wander step rule for a
+// wandering creature).
+bool Map::GetWalkRandomPositionNavGrid(Transport* transport, float& x, float& y, float& z, float maxRadius, uint32 moveAllowedFlags, bool wander) const
+{
+    float const radius = maxRadius * rand_norm_f();
+    float const angle = rand_norm_f() * (M_PI_F * 2.0f);
+    float point[3] = { x, y, z };
+    if (transport)
+        transport->CalculatePassengerOffset(point[0], point[1], point[2]);
+
+    float endPosition[3];
+    bool found = false;
+    if (NavGrid::MapData const* grid = transport ? sNavGridMgr.GetModel(transport->GetDisplayId()) : sNavGridMgr.GetMap(GetId()))
+    {
+        NavGrid::Searcher& search = sNavGridMgr.GetSearcher(*grid);
+        search.flt.include = uint16(moveAllowedFlags);
+        search.flt.exclude = NAV_STEEP_SLOPES;
+        if (wander)
+            search.stepLimit = sNavGridMgr.WanderStepLimit();
+        NavGrid::V3 end;
+        if (search.ray(NavGrid::V3{ point[0], point[1], point[2] }, search.flt, cosf(angle), sinf(angle), std::max(radius, 0.01f), end) &&
+            MaNGOS::IsValidMapCoord(end.x, end.y, end.z))
+        {
+            endPosition[0] = end.x;
+            endPosition[1] = end.y;
+            endPosition[2] = end.z;
+            found = true;
+        }
+    }
+
+    if (!found)
+    {
+        Geometry::GetNearPoint2DAroundPosition(point[0], point[1], endPosition[0], endPosition[1], radius, frand(0, M_PI_F * 2));
+        endPosition[2] = point[2];
+    }
+
+    if (transport)
+        transport->CalculatePassengerPosition(endPosition[0], endPosition[1], endPosition[2]);
+    if (!MaNGOS::IsValidMapCoord(endPosition[0], endPosition[1], endPosition[2]))
+        return false;
+    x = endPosition[0];
+    y = endPosition[1];
+    z = endPosition[2];
+    // 2. We specify with the vmaps (the first step basically allows you to select the floor)
+    if (transport)
+        z += 0.5f; // Allow us a little error (mmaps not very precise regarding height computations)
+    else
+    {
+        float vmapH = GetHeight(x, y, z);
+        if (vmapH > z)
+            z = vmapH;
+    }
+    return true;
+}
+
 // This will generate a random point to all directions in water for the provided point in radius range.
 bool Map::GetSwimRandomPosition(float& x, float& y, float& z, float radius, GridMapLiquidData& liquid_status, bool randomRange/* = true*/) const
 {
@@ -3316,9 +3445,12 @@ bool Map::GetSwimRandomPosition(float& x, float& y, float& z, float radius, Grid
     return false;
 }
 
-bool Map::GetWalkRandomPosition(Transport* transport, float& x, float& y, float& z, float maxRadius, bool allowStraightPath, uint32 moveAllowedFlags) const
+bool Map::GetWalkRandomPosition(Transport* transport, float& x, float& y, float& z, float maxRadius, bool allowStraightPath, uint32 moveAllowedFlags, bool wander) const
 {
     ASSERT(MaNGOS::IsValidMapCoord(x, y, z));
+
+    if (sNavGridMgr.IsActive())
+        return GetWalkRandomPositionNavGrid(transport, x, y, z, maxRadius, moveAllowedFlags, wander);
 
     // Find the navMeshQuery.
     MMAP::MMapManager* mmap = MMAP::MMapFactory::createOrGetMMapManager();

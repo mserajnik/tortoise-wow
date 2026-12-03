@@ -21,6 +21,7 @@
 #include "MapManager.h"
 #include "ObjectMgr.h"
 #include "MoveMap.h"
+#include "NavGridManager.h"
 #include "World.h"
 
 TransportMgr sTransportMgr;
@@ -85,6 +86,7 @@ void TransportMgr::LoadTransportTemplates()
         transport.entry = entry;
         GeneratePath(goInfo, &transport);
         MMAP::MMapFactory::createOrGetMMapManager()->loadGameObject(goInfo->displayId);
+        sNavGridMgr.LoadModel(goInfo->displayId);
 
         // transports in instance are only on one map
         if (transport.inInstance)

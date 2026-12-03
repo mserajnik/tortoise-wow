@@ -207,6 +207,48 @@ vmap.petLOS = 1
 
 mmap.enabled = 1
 
+# Navigation.Engine. The data and search that pathfinding uses (mmap.enabled switches both off). Read at startup.
+#     0 = Detour on the navmesh (mmaps/) (default)
+#     1 = the navigation grid (navgrid/ beside maps/: the client-rule grid that MoveMapGen --navGrid builds); the
+#         server's .map files must be the ones the grid was built from
+
+Navigation.Engine = 0
+
+# Navigation.CacheMode. Where the navigation grid's decoded blocks are kept. Read at startup.
+#     0 = one cache per thread that searches paths (map, motion and object update threads, the world thread)
+#     1 = one cache shared by all threads (default)
+
+Navigation.CacheMode = 1
+
+# Navigation.CacheBlocks. Decoded blocks of 16 x 16 cells per cache (about 3 KB each). Read at startup.
+#     Default: 32768 (about 100 MB)
+
+Navigation.CacheBlocks = 32768
+
+# Navigation.CreatureSearchLimit. The coarse nodes (clusters of 64 x 64 cells, 17 yd) a creature's path search may
+#     visit; a search that reaches it ends incomplete toward the target, as Detour's does at its node limit. Players,
+#     bots and GM commands are not limited. 0 = no limit.
+#     Default: 4096
+
+Navigation.CreatureSearchLimit = 4096
+
+# Navigation.WanderStepLimit. The largest rise onto a model (furniture, objects) a wandering creature steps up, yd.
+#     0 = off: wandering creatures follow the client's step rule like every other move (default)
+
+Navigation.WanderStepLimit = 0
+
+# Navigation.VerifyTiles. Check every tile's crc32 against the map index and every link across a tile edge when a
+#     map's navigation grid loads (it then reads all of the map's files once). Read at startup.
+#     Default: 1
+
+Navigation.VerifyTiles = 1
+
+# Navigation.DetourForModules. With the navigation grid, also load the Detour navmesh for modules that call Detour
+#     themselves (TortoiseBots until it uses the navigation interface). Read at startup.
+#     Default: 0
+
+Navigation.DetourForModules = 0
+
 # Collision.Models.Unload. Free model when no one uses it anymore.
 
 Collision.Models.Unload = 1

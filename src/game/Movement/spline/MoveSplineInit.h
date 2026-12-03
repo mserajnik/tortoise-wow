@@ -129,6 +129,8 @@ namespace Movement
             if (options & MOVE_EXCLUDE_STEEP_SLOPES)
                 path.ExcludeSteepSlopes();
             path.setUseStrightPath(options & MOVE_STRAIGHT_PATH);
+            if (options & MOVE_WANDER)
+                path.SetWander();
             path.calculate(dest.x, dest.y, dest.z, options & MOVE_FORCE_DESTINATION);
             Move(&path);
         }

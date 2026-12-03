@@ -32,6 +32,7 @@ using Movement::PointsArray;
 class Unit;
 class Transport;
 struct GridMapLiquidData;
+namespace NavGrid { struct MapData; }
 
 // 64*6.0f=384y  number_of_points*interval = max_path_len
 // this is way more than actual evade range
@@ -90,6 +91,10 @@ class PathInfo
         void SetTransport(Transport* t) { m_transport = t; }
         Transport* GetTransport() const { return m_transport; }
         void FillTargetAllowedFlags(Unit* target);
+        // the search is not capped for a creature (GM commands); the navigation grid engine only
+        void SetUncapped() { m_uncapped = true; }
+        // a wandering creature's path: the wander step rule applies (Navigation.WanderStepLimit)
+        void SetWander() { m_wander = true; }
     private:
 
         dtPolyRef       m_pathPolyRefs[MAX_PATH_LENGTH];   // array of detour polygon references
@@ -110,6 +115,8 @@ class PathInfo
         const dtNavMesh*        m_navMesh;          // the nav mesh
         const dtNavMeshQuery*   m_navMeshQuery;     // the nav mesh query used to find the path
         uint32          m_targetAllowedFlags;
+        bool            m_uncapped;
+        bool            m_wander;
 
         dtQueryFilter m_filter;                     // use single filter for all movements, update it when needed
 
@@ -128,6 +135,12 @@ class PathInfo
 
         dtPolyRef getPolyByLocation(const float* point, float *distance, uint32 flags = 0);
         bool HaveTiles(const Vector3& p) const;
+        static bool InNoMovementArea(Unit const* unit);
+
+        // the navigation grid engine (Navigation.Engine 1)
+        bool calculateNavGrid(Vector3 const& start, Vector3 dest, bool forceDest, bool offsets);
+        void BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, NavGrid::MapData const& grid);
+        void ApplyForcedDestination();
 
         void BuildPolyPath(const Vector3 &startPos, const Vector3 &endPos);
         void BuildPointPath(const float *startPoint, const float *endPoint, float distToStartPoly, float distToEndPoly);
