@@ -174,6 +174,10 @@ public:
     // where the coarse path reaches this length and is incomplete, since its points could not reach further anyway
     // (somewhat more than maxPoints times maxStep)
     float prefixLength = 0;
+    // when the coarse search runs out of nodes toward an end of the start's component, the node it got nearest the end
+    // stands in for the end and the path ends there, incomplete, as Detour's partial path ends at its node nearest the
+    // end (false: the piece searches toward the end follow, the whole one and the second, greedier one)
+    bool coarsePartial = false;
     float maxLength = 0;          // the path is cut after this length along the ground, yd (0: no limit)
     float stepLimit = 0;          // the wander step rule: the largest rise onto a model level, yd (0: off)
     // piece limit of the search toward an end in another component when nothing of the start's lies near it: Detour's
@@ -236,6 +240,7 @@ public:
         maxPoints = 0;
         maxStep = 0;
         prefixLength = 0;
+        coarsePartial = false;
         maxLength = 0;
         stepLimit = 0;
         unreachableLimit = 2048;
@@ -881,6 +886,8 @@ public:
         };
         push(hypotf(e.X - s.X, e.Z - s.Z), 0);
         int goal = -1;
+        int nearest = 0;  // the expanded node nearest the end
+        float nearestD = hypotf(e.X - s.X, e.Z - s.Z);
         const MapData& md = m->map;
         while (!cheap.empty())
         {
@@ -898,6 +905,14 @@ public:
             co[ci].closed = true;
             st.coarseExpanded++;
             st.work += W_EXPAND;
+            {
+                const float d = hypotf(e.X - co[ci].X, e.Z - co[ci].Z);
+                if (d < nearestD)
+                {
+                    nearestD = d;
+                    nearest = ci;
+                }
+            }
             if (co[ci].key == ce)
             {
                 goal = ci;
@@ -962,8 +977,15 @@ public:
         }
         midCoarse_ = -1;
         if (goal < 0)
-            return false;
-        st.coarseFound = true;
+        {
+            // out of coarse nodes (coarsePartial): the node nearest the end stands in for it
+            if (!(coarsePartial && st.coarseLimit && nearest > 0))
+                return false;
+            goal = nearest;
+            midCoarse_ = co[goal].key;
+        }
+        else
+            st.coarseFound = true;
         if (prefixLength > 0)
         {
             // the node where the coarse path reaches prefixLength ends the corridor
@@ -1896,6 +1918,7 @@ public:
         uint8_t liveEnd, liveStart, useOffMesh, cornersOnly;
         int maxPoints, unreachableLimit, cellLimit, coarse, pieces, corridor, retry;
         float maxLength, stepLimit, pointStep, maxStep, prefixLength;
+        uint8_t coarsePartial;
         long workLimit;
     };
     struct MemoSlot
@@ -1928,7 +1951,7 @@ public:
         k.liveEnd = liveEnd; k.liveStart = liveStart; k.useOffMesh = useOffMesh; k.cornersOnly = cornersOnly;
         k.maxPoints = maxPoints; k.unreachableLimit = unreachableLimit; k.cellLimit = cellLimit;
         k.coarse = lim.coarse; k.pieces = lim.pieces; k.corridor = lim.corridor; k.retry = lim.retry;
-        k.maxLength = maxLength; k.stepLimit = stepLimit; k.pointStep = pointStep; k.maxStep = maxStep; k.prefixLength = prefixLength;
+        k.maxLength = maxLength; k.stepLimit = stepLimit; k.pointStep = pointStep; k.maxStep = maxStep; k.prefixLength = prefixLength; k.coarsePartial = coarsePartial;
         k.workLimit = workLimit;
         uint64_t h = 1469598103934665603ull;
         const uint8_t* b = (const uint8_t*)&k;

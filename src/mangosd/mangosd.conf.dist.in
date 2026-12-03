@@ -226,11 +226,20 @@ Navigation.CacheMode = 1
 Navigation.CacheBlocks = 32768
 
 # Navigation.CreatureSearchLimit. The coarse nodes (clusters of 64 x 64 cells, 17 yd) a creature's path search may
-#     visit; a search that reaches it ends incomplete toward the target, as Detour's does at its node limit. Players,
-#     bots and GM commands are not limited. 0 = no limit.
+#     visit; a search that reaches it ends incomplete toward the target, as Detour's does at its node limit. Players
+#     and bots have Navigation.PlayerSearchLimit; GM commands are not limited. 0 = no limit.
 #     Default: 4096
 
 Navigation.CreatureSearchLimit = 4096
+
+# Navigation.PlayerSearchLimit. The coarse nodes a player's or bot's path search may visit; a search that reaches it
+#     ends at the coarse node it got nearest the target, incomplete, as Detour's partial path ends at its node nearest
+#     the target (TortoiseBots then asks again from there). 0 = no limit (16384 coarse nodes, then the piece searches
+#     toward the target).
+#     Default: 2048 (1.33 times the least that keeps every logged bot path Detour completes complete; a bot search that
+#     runs out of work takes about a quarter less time than with 4096)
+
+Navigation.PlayerSearchLimit = 2048
 
 # Navigation.CreatureWorkLimit, Navigation.PlayerWorkLimit. The work one path search (or walk query) may do, counted
 #     across all of its steps (locating the ends, the nearest reachable spot, the coarse and piece searches, a repair's

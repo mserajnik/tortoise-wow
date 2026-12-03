@@ -269,7 +269,16 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
         search.workLimit = long(sNavGridMgr.CreatureWorkLimit());
     }
     else if (!m_uncapped)
+    {
         search.workLimit = long(sNavGridMgr.PlayerWorkLimit());
+        // a player's or bot's coarse search stops at Navigation.PlayerSearchLimit nodes, and the path then ends at the
+        // coarse node it got nearest the end, incomplete, as Detour's partial path ends at its node nearest the end
+        if (uint32 const limit = sNavGridMgr.PlayerSearchLimit())
+        {
+            search.lim.coarse = int(limit);
+            search.coarsePartial = true;
+        }
+    }
     bool const logOn = sNavGridMgr.QueryLogOn();
     search.timing = logOn;
     auto const queryStart = std::chrono::steady_clock::now();

@@ -99,6 +99,7 @@ void NavGridManager::Reconfigure(NavGridSettings const& settings)
     m_creatureWork.store(settings.creatureWork, std::memory_order_relaxed);
     m_playerWork.store(settings.playerWork, std::memory_order_relaxed);
     m_queryMemo.store(std::min<uint32>(settings.queryMemo, 4096), std::memory_order_relaxed);
+    m_playerLimit.store(settings.playerLimit, std::memory_order_relaxed);
     m_queryLogUs.store(settings.queryLogUs, std::memory_order_relaxed);
     m_queryLogIncomplete.store(settings.queryLogIncomplete, std::memory_order_relaxed);
     bool const logOn = settings.queryLogUs || settings.queryLogIncomplete;

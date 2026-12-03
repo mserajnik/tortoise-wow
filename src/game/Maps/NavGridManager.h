@@ -28,6 +28,7 @@ struct NavGridSettings
     uint32 creatureWork = 0;       // the work limit of a creature's query (pets included) and of a walk query (0: none)
     uint32 playerWork = 0;         // the work limit of a player's or bot's query (0: none)
     uint32 queryMemo = 0;          // the memo of recent queries per thread, slots (0: none)
+    uint32 playerLimit = 0;        // coarse nodes of a player's or bot's search, then a partial path (0: no limit)
     uint32 queryLogUs = 0;         // queries of at least this many microseconds go to navquery.log (0: none)
     bool queryLogIncomplete = false;  // every player or bot query that does not reach its end goes there too
     std::string logsDir;           // the folder of navquery.log
@@ -86,6 +87,7 @@ class NavGridManager
         uint32 CreatureWorkLimit() const { return m_creatureWork.load(std::memory_order_relaxed); }
         uint32 PlayerWorkLimit() const { return m_playerWork.load(std::memory_order_relaxed); }
         uint32 QueryMemoSize() const { return m_queryMemo.load(std::memory_order_relaxed); }
+        uint32 PlayerSearchLimit() const { return m_playerLimit.load(std::memory_order_relaxed); }
         // the query log (navquery.log): the threshold in microseconds (0: off unless incomplete player queries are logged)
         uint32 QueryLogUs() const { return m_queryLogUs.load(std::memory_order_relaxed); }
         bool QueryLogIncomplete() const { return m_queryLogIncomplete.load(std::memory_order_relaxed); }
@@ -125,6 +127,7 @@ class NavGridManager
         std::atomic<uint32> m_creatureWork{ 0 };
         std::atomic<uint32> m_playerWork{ 0 };
         std::atomic<uint32> m_queryMemo{ 0 };
+        std::atomic<uint32> m_playerLimit{ 0 };
         std::atomic<uint32> m_queryLogUs{ 0 };
         std::atomic<bool> m_queryLogIncomplete{ false };
         std::atomic<bool> m_queryLogOn{ false };
