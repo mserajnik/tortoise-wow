@@ -240,6 +240,7 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     search.flt.include = m_filter.getIncludeFlags();
     search.flt.exclude = m_filter.getExcludeFlags();
     search.liveEnd = true;
+    search.liveStart = true;
     search.endInclude = uint16(m_targetAllowedFlags);
     search.maxPoints = MAX_POINT_PATH_LENGTH;
     if (m_pointPathLimit < MAX_POINT_PATH_LENGTH)

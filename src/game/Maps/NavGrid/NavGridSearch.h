@@ -160,6 +160,9 @@ public:
     uint16_t endInclude = 0;      // more areas the end may be located on (Detour's target flags)
     bool liveEnd = false;         // locate the end with the include flags only, as PathFinder does; an end the filter
                                   // excludes is then an end the start cannot reach
+    bool liveStart = false;       // locate the start with the include flags only, as PathFinder does; a start on a level
+                                  // the filter excludes then leaves its piece over the filter's levels, as Detour leaves
+                                  // a start polygon the filter excludes (the piece's own cells stay open to the walk)
     bool useOffMesh = true;       // false: the off-mesh links (offmesh.txt, spawn exits) are not taken (the generator's report)
     bool cornersOnly = false;     // points at the corners only (PathFinder's straight path)
     int maxPoints = 0;            // longer steps so the points fit, then cut (0: no limit)
@@ -181,6 +184,15 @@ public:
     static constexpr long W_EXPAND = 2, W_LINK = 1, W_CELL = 8, W_STEP = 1, W_SCAN = 1, W_PORTAL = 1, W_POINT = 1, W_DECODE = 40;
     // the query's work so far, its blocks decoded included
     long workNow() const { return st.work + W_DECODE * (m->cache.decodes + m->cache.heightDecodes - decodes0_); }
+    // the filter allows level k of cell r, or it lies in the start's piece the filter excludes (liveStart)
+    bool allowedAt(CellRef& r, int k) const
+    {
+        return flt.allowed(m->area(r, k)) || (startExempt_ >= 0 && View::pieceKeyOf(r, k) == startExempt_);
+    }
+    bool allowedCell(int gx, int gz, int k) const
+    {
+        return flt.allowed(m->cellArea(gx, gz, k)) || (startExempt_ >= 0 && View::pieceKeyOf(m->cell(gx, gz), k) == startExempt_);
+    }
     bool overSearch() const { return workLimit > 0 && workNow() > workLimit; }
     bool overEmit() const { return workLimit > 0 && workNow() > workLimit + workLimit / 4; }
     // folds the blocks decoded so far into st.work
@@ -207,6 +219,7 @@ public:
         pointStep = 4.0f;
         endInclude = 0;
         liveEnd = false;
+        liveStart = false;
         useOffMesh = true;
         cornersOnly = false;
         maxPoints = 0;
@@ -490,7 +503,7 @@ public:
                     failT = (float)tEnter;
                     return false;
                 }
-                if (!fltAll && (!flt.allowed(m->area(rx, a1)) || !flt.allowed(m->area(rz, b1))))
+                if (!fltAll && (!allowedAt(rx, a1) || !allowedAt(rz, b1)))
                 {
                     failT = (float)tEnter;
                     return false;
@@ -520,7 +533,7 @@ public:
             }
             k = nk;
             cur = nref;
-            if (!fltAll && !flt.allowed(m->area(cur, k)))
+            if (!fltAll && !allowedAt(cur, k))
             {
                 failT = (float)tEnter;
                 return false;
@@ -549,6 +562,7 @@ public:
     {
         fltAll = flt.all();
         st = SearchStats();
+        startExempt_ = -1;
         m->beginQuery();
         decodes0_ = m->cache.decodes + m->cache.heightDecodes;
         const Loc a = locate(p, startFilter, zSearch);
@@ -1048,8 +1062,7 @@ public:
                     const int b2 = m->link(cur.GX, cur.GZ + dZ(ddz), orth[ddz], ddx);
                     if (a2 < 0 || a2 != b2)
                         continue;
-                    if (!flt.allowed(m->cellArea(cur.GX + dX(ddx), cur.GZ, orth[ddx])) ||
-                        !flt.allowed(m->cellArea(cur.GX, cur.GZ + dZ(ddz), orth[ddz])))
+                    if (!allowedCell(cur.GX + dX(ddx), cur.GZ, orth[ddx]) || !allowedCell(cur.GX, cur.GZ + dZ(ddz), orth[ddz]))
                         continue;
                     nx = cur.GX + dX(ddx);
                     nz = cur.GZ + dZ(ddz);
@@ -1066,7 +1079,7 @@ public:
                             continue;
                     }
                 }
-                if (!flt.allowed(m->cellArea(nx, nz, nk)))
+                if (!allowedCell(nx, nz, nk))
                     continue;
                 if (!inCorridor(nx, nz, nk))
                     continue;
@@ -1467,7 +1480,16 @@ public:
         m->beginQuery();
         decodes0_ = m->cache.decodes + m->cache.heightDecodes;
         StepTimer tm(*this, T_LOCATE);
-        s_ = locate(from, flt, 10.0f, NO_COMP, &startDist);
+        startExempt_ = -1;
+        if (liveStart)
+        {
+            Filter sf;
+            sf.include = flt.include;
+            sf.exclude = 0;
+            s_ = locate(from, sf, 10.0f, NO_COMP, &startDist);
+        }
+        else
+            s_ = locate(from, flt, 10.0f, NO_COMP, &startDist);
         if (liveEnd)
         {
             Filter ef;
@@ -1491,28 +1513,73 @@ public:
         Loc s = s_, e = e_;
         kind = PK_NORMAL;
         bool nearSpot = false;
-        const CellRef csr = m->cell(s.GX, s.GZ);
+        CellRef csr = m->cell(s.GX, s.GZ);
         // with a filter that excludes steep levels, the components without them
         const bool noSteep = (flt.exclude & NAV_STEEP_SLOPES) != 0;
-        const uint32_t cs = noSteep ? m->comp2(csr, s.k) : m->comp(csr, s.k);
+        uint32_t cs = noSteep ? m->comp2(csr, s.k) : m->comp(csr, s.k);
         CellRef cer = m->cell(e.GX, e.GZ);
         uint32_t ce = noSteep ? m->comp2(cer, e.k) : m->comp(cer, e.k);
         // an end the filter excludes (located with the include flags only) is out of reach
         if (liveEnd && !fltAll && !flt.allowed(m->area(cer, e.k)))
             ce = NO_COMP;
+        // a start on a level the filter excludes (liveStart): its piece leads to the components of the pieces it links
+        // that the filter allows
+        std::vector<uint32_t> startComps(1, cs);
+        if (!fltAll && !flt.allowed(m->area(csr, s.k)))
+        {
+            startExempt_ = View::pieceKeyOf(csr, s.k);
+            startComps.clear();
+            const MapData& md = m->map;
+            md.nodeLinks(startExempt_, [&](const NodeLink& l) {
+                st.work += W_LINK;
+                if ((l.kind == 1 && !useOffMesh) || !flt.maskAny(md.pieceGroup(l.key)))
+                    return;
+                const TileB* t = md.tileAt((int)(l.key >> 40) & 63, (int)(l.key >> 32) & 255);
+                const uint32_t c = t ? View::compOfPiece(t, (uint32_t)(l.key & 0xffffffff), noSteep) : NO_COMP;
+                if (c != NO_COMP && std::find(startComps.begin(), startComps.end(), c) == startComps.end())
+                    startComps.push_back(c);
+            });
+            cs = startComps.empty() ? NO_COMP : startComps[0];
+        }
+        bool reach = false;
+        for (uint32_t c : startComps)
+            if (View::reaches(csr, c, ce, noSteep))
+            {
+                reach = true;
+                cs = c;
+                break;
+            }
         // (without the off-mesh links the components, which count them, say nothing: the search's limits decide)
-        if (useOffMesh && !View::reaches(csr, cs, ce, noSteep))
+        if (useOffMesh && !reach)
         {
             st.unreachable = true;
             kind = PK_INCOMPLETE;
             StepTimer tm(*this, T_NEAR);
-            Loc e2 = locate(to_, flt, 10.0f, cs);
-            if (!e2.ok())
+            // the nearest reachable spot of any of the start's components
+            Loc e2;
+            float bestD = 1e30f;
+            for (uint32_t c : startComps)
             {
-                st.nearSearch = true;
-                e2 = nearestReachable(to_, cs, noSteep);
-                st.nearFound = e2.ok();
+                float d = 1e30f;
+                Loc q = locate(to_, flt, 10.0f, c, &d);
+                if (!q.ok())
+                {
+                    st.nearSearch = true;
+                    q = nearestReachable(to_, c, noSteep);
+                    if (q.ok())
+                    {
+                        const V3 qp = pointOf(q);
+                        d = sqrtf((qp.x - to_.x) * (qp.x - to_.x) + (qp.y - to_.y) * (qp.y - to_.y) + (qp.z - to_.z) * (qp.z - to_.z));
+                    }
+                }
+                if (q.ok() && d < bestD)
+                {
+                    bestD = d;
+                    e2 = q;
+                }
             }
+            if (st.nearSearch)
+                st.nearFound = e2.ok();
             if (e2.ok())
             {
                 e = e2;
@@ -1770,6 +1837,7 @@ private:
     float hWeight = 1.0f;   // the piece search's heuristic weight (the second search raises it)
     int limitNow = 4096;
     long decodes0_ = 0;  // the cache's decodes when the query began
+    int64_t startExempt_ = -1;  // the start's piece when the filter excludes it (liveStart), else -1
     bool fltAll = true;
     bool useAllowed = false;
     Loc s_, e_;
