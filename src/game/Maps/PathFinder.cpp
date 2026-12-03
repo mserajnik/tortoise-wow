@@ -247,6 +247,8 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     // MAX_POINT_PATH_LENGTH points and incomplete, as Detour's is at its corridor and point limits (TortoiseBots takes
     // a gap of more than 11 yd between points for a broken route)
     search.maxStep = 8.0f;
+    // and the pieces are searched for the first part of a long path only, a quarter more than those points reach
+    search.prefixLength = 1.25f * MAX_POINT_PATH_LENGTH * search.maxStep;
     if (m_pointPathLimit < MAX_POINT_PATH_LENGTH)
         search.maxLength = m_pointPathLimit * SMOOTH_PATH_STEP_SIZE;
     search.cornersOnly = m_useStraightPath;

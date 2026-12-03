@@ -64,6 +64,7 @@ struct SearchStats
     bool workLimited = false;  // the work limit stopped a step of the query
     bool workCut = false;      // the work limit cut the path's points
     bool memo = false;         // the result came from the memo of recent queries
+    bool prefix = false;       // the path ends at an intermediate coarse node (prefixLength)
     long work = 0;             // the query's work, in units (Searcher::W_*)
     long ns[T_MAX] = {};       // time per step, with timing on
 };
@@ -169,6 +170,10 @@ public:
     int maxPoints = 0;            // longer steps so the points fit, then cut (0: no limit)
     float maxStep = 0;            // the longest step maxPoints may stretch to, yd; a path that needs more points is cut
                                   // at maxPoints and incomplete (0: no limit)
+    // the length of coarse path the pieces are searched for, yd (0: all of it): a longer path ends at the coarse node
+    // where the coarse path reaches this length and is incomplete, since its points could not reach further anyway
+    // (somewhat more than maxPoints times maxStep)
+    float prefixLength = 0;
     float maxLength = 0;          // the path is cut after this length along the ground, yd (0: no limit)
     float stepLimit = 0;          // the wander step rule: the largest rise onto a model level, yd (0: off)
     // piece limit of the search toward an end in another component when nothing of the start's lies near it: Detour's
@@ -230,6 +235,7 @@ public:
         cornersOnly = false;
         maxPoints = 0;
         maxStep = 0;
+        prefixLength = 0;
         maxLength = 0;
         stepLimit = 0;
         unreachableLimit = 2048;
@@ -673,13 +679,22 @@ public:
         return i;
     }
 
-    int pieceSearch(const Loc& s, const Loc& e, bool& found)
+    int pieceSearch(const Loc& s, const Loc& eLoc, bool& found)
     {
+        // the point the search aims at: the end, or the entry point of the intermediate coarse node
+        Loc e = eLoc;
+        if (midCoarse_ >= 0)
+        {
+            e.X = midX_;
+            e.Z = midZ_;
+        }
         pn.clear();
         heap.clear();
         pmap.reset((size_t)std::max(lim.pieces, limitNow) * 4);
         const CellRef cs = m->cell(s.GX, s.GZ), ce = m->cell(e.GX, e.GZ);
         const int64_t ekey = View::pieceKeyOf(ce, e.k);
+        // toward an intermediate coarse node (prefixLength): any of its pieces ends the search, aimed at its entry
+        const bool toMid = midCoarse_ >= 0;
         PNode n0{};
         n0.key = View::pieceKeyOf(cs, s.k);
         n0.X = s.X;
@@ -708,7 +723,7 @@ public:
             pn[ci].closed = true;
             st.pieceExpanded++;
             st.work += W_EXPAND;
-            if (pn[ci].key == ekey)
+            if (toMid ? m->map.coarseOf(pn[ci].key) == midCoarse_ : pn[ci].key == ekey)
             {
                 found = true;
                 return ci;
@@ -945,9 +960,36 @@ public:
                 push(g + COARSE_WEIGHT * hypotf(e.X - nx, e.Z - nz), ni);
             });
         }
+        midCoarse_ = -1;
         if (goal < 0)
             return false;
         st.coarseFound = true;
+        if (prefixLength > 0)
+        {
+            // the node where the coarse path reaches prefixLength ends the corridor
+            std::vector<int> chain;
+            for (int i = goal; i >= 0; i = co[i].parent)
+                chain.push_back(i);
+            const float limitCells = prefixLength / (float)CELL;
+            float acc = 0;
+            for (size_t q = chain.size() - 1; q > 0; --q)
+            {
+                const CoNode& a = co[chain[q]];
+                const CoNode& b = co[chain[q - 1]];
+                acc += hypotf(b.X - a.X, b.Z - a.Z);
+                if (acc >= limitCells && q - 1 > 0)
+                {
+                    goal = chain[q - 1];
+                    midCoarse_ = co[goal].key;
+                    break;
+                }
+            }
+        }
+        if (midCoarse_ >= 0)
+        {
+            midX_ = co[goal].X;
+            midZ_ = co[goal].Z;
+        }
         allowed.reset(4096);
         int na = 0;
         for (int i = goal; i >= 0; i = co[i].parent)
@@ -1606,7 +1648,8 @@ public:
             // end itself with the small limit
             const float straight = hypotf(e.X - s.X, e.Z - s.Z) * (float)CELL;
             // (when the work limit stopped the way there, its points stand: there is no work left for another search)
-            if ((!reachedGoal || cornerLength > NEAR_FACTOR * straight + NEAR_EXTRA) && !(overSearch() && points.size() >= 2))
+            // (nor when the way there is only searched for its first prefixLength yd: it leads there)
+            if ((!reachedGoal || cornerLength > NEAR_FACTOR * straight + NEAR_EXTRA) && !(overSearch() && points.size() >= 2) && !st.prefix)
             {
                 st.nearRejected = true;
                 points.clear();
@@ -1656,6 +1699,7 @@ public:
         }
         bool found;
         int last;
+        midCoarse_ = -1;
         {
             const CellRef cs0 = m->cell(s.GX, s.GZ), ce0 = m->cell(e.GX, e.GZ);
             const int64_t ks = m->map.coarseOf(View::pieceKeyOf(cs0, s.k)), ke = m->map.coarseOf(View::pieceKeyOf(ce0, e.k));
@@ -1678,6 +1722,7 @@ public:
                 st.coarseFallback = true;
                 useAllowed = false;
                 st.pieceLimit = false;
+                midCoarse_ = -1;
                 last = pieceSearch(s, e, found);
             }
             useAllowed = false;
@@ -1701,8 +1746,12 @@ public:
             path.push_back(i);
         std::reverse(path.begin(), path.end());
         st.corridor = (int)path.size();
+        // a path to the intermediate coarse node ends where the search entered it, incomplete
+        const bool viaMid = found && midCoarse_ >= 0;
+        if (viaMid)
+            st.prefix = true;
         Loc goal = e;
-        if (!found)
+        if (!found || viaMid)
         {
             kind = PK_INCOMPLETE;
             const PNode& N = pn[last];
@@ -1761,7 +1810,7 @@ public:
             StepTimer tm(*this, T_EMIT);
             if (emitCorners(corners))
             {
-                reachedGoal = found && !st.workCut;
+                reachedGoal = found && !viaMid && !st.workCut;
                 return;
             }
         }
@@ -1789,7 +1838,7 @@ public:
             kind = PK_INCOMPLETE;
         pull(s, cells, goal, reached, corners);
         emitCorners(corners);
-        reachedGoal = found && reached;
+        reachedGoal = found && !viaMid && reached;
     }
 
     // a path under the wander step rule that the straight walk did not give: a cell search in a box of 8 yd round the
@@ -1846,7 +1895,7 @@ public:
         uint16_t include, exclude, endInclude;
         uint8_t liveEnd, liveStart, useOffMesh, cornersOnly;
         int maxPoints, unreachableLimit, cellLimit, coarse, pieces, corridor, retry;
-        float maxLength, stepLimit, pointStep, maxStep;
+        float maxLength, stepLimit, pointStep, maxStep, prefixLength;
         long workLimit;
     };
     struct MemoSlot
@@ -1879,7 +1928,7 @@ public:
         k.liveEnd = liveEnd; k.liveStart = liveStart; k.useOffMesh = useOffMesh; k.cornersOnly = cornersOnly;
         k.maxPoints = maxPoints; k.unreachableLimit = unreachableLimit; k.cellLimit = cellLimit;
         k.coarse = lim.coarse; k.pieces = lim.pieces; k.corridor = lim.corridor; k.retry = lim.retry;
-        k.maxLength = maxLength; k.stepLimit = stepLimit; k.pointStep = pointStep; k.maxStep = maxStep;
+        k.maxLength = maxLength; k.stepLimit = stepLimit; k.pointStep = pointStep; k.maxStep = maxStep; k.prefixLength = prefixLength;
         k.workLimit = workLimit;
         uint64_t h = 1469598103934665603ull;
         const uint8_t* b = (const uint8_t*)&k;
@@ -1946,6 +1995,8 @@ private:
     float hWeight = 1.0f;   // the piece search's heuristic weight (the second search raises it)
     int limitNow = 4096;
     long decodes0_ = 0;  // the cache's decodes when the query began
+    int64_t midCoarse_ = -1;     // the intermediate coarse node the corridor ends at (prefixLength), else -1
+    float midX_ = 0, midZ_ = 0;  // where the coarse search entered it
     int64_t startExempt_ = -1;  // the start's piece when the filter excludes it (liveStart), else -1
     bool fltAll = true;
     bool useAllowed = false;
