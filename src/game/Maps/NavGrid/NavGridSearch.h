@@ -53,7 +53,8 @@ struct SearchStats
     long losSteps = 0, losCalls = 0, pieceNodes = 0, pieceExpanded = 0, cellNodes = 0, cellExpanded = 0, repairs = 0;
     bool straight = false, pieceLimit = false, cellLimit = false, unreachable = false, retried = false, coarseFallback = false;
     long coarseExpanded = 0;
-    bool coarseFound = false, coarseLimit = false, nearSearch = false, nearRejected = false, truncated = false, pointsCut = false;
+    bool coarseFound = false, coarseLimit = false, nearSearch = false, nearFound = false, nearRejected = false, truncated = false;
+    bool pointsCut = false;
     int corridor = 0, corners = 0;
 };
 
@@ -1382,6 +1383,7 @@ public:
             {
                 st.nearSearch = true;
                 e2 = nearestReachable(to_, cs, noSteep);
+                st.nearFound = e2.ok();
             }
             if (e2.ok())
             {

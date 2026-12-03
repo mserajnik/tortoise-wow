@@ -395,6 +395,7 @@ ChatCommand * ChatHandler::getCommandTable()
     {
         { "path",            SEC_DEVELOPER,     false, &ChatHandler::HandleMmapsPathCommand,         "", nullptr },//HandleMmapsNearCommand
         { "near",            SEC_DEVELOPER,     false, &ChatHandler::HandleMmapsNearCommand,         "", nullptr },
+        { "stats",           SEC_DEVELOPER,     false, &ChatHandler::HandleMmapsStatsCommand,        "", nullptr },
         { nullptr,          0,                  false, nullptr,                                        "", nullptr }
     };
 

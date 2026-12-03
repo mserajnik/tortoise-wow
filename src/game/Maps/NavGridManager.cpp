@@ -204,6 +204,29 @@ NavGrid::Searcher& NavGridManager::GetSearcher(NavGrid::MapData const& grid)
     return searcher;
 }
 
+void NavGridManager::Record(NavGrid::Searcher const& search, bool capped, uint64 nanoseconds, long decodes)
+{
+    ++m_stats.queries;
+    if (search.kind != NavGrid::PK_NORMAL)
+        ++m_stats.incomplete;
+    if (search.st.unreachable)
+        ++m_stats.unreachable;
+    if (search.st.nearFound && !search.st.nearRejected)
+        ++m_stats.nearSpot;
+    if (search.st.nearRejected)
+        ++m_stats.nearRejected;
+    if (capped && search.st.coarseLimit)
+        ++m_stats.capped;
+    if (search.st.repairs)
+        ++m_stats.repairs;
+    m_stats.decodes += uint64(decodes);
+    m_stats.nanoseconds += nanoseconds;
+    uint64 slowest = m_stats.slowest.load(std::memory_order_relaxed);
+    while (nanoseconds > slowest && !m_stats.slowest.compare_exchange_weak(slowest, nanoseconds))
+    {
+    }
+}
+
 uint32 NavGridManager::GetLoadedMapsCount() const
 {
     std::lock_guard<std::mutex> lock(m_loadLock);

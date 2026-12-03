@@ -13810,6 +13810,31 @@ bool ChatHandler::HandleFactionAtWarCommand(char* args)
 }
 
 
+bool ChatHandler::HandleMmapsStatsCommand(char* /*args*/)
+{
+    if (!sNavGridMgr.IsActive())
+    {
+        uint32 const maps = MMAP::MMapFactory::createOrGetMMapManager()->getLoadedMapsCount();
+        uint32 const tiles = MMAP::MMapFactory::createOrGetMMapManager()->getLoadedTilesCount();
+        PSendSysMessage("Detour: %u maps, %u tiles loaded.", maps, tiles);
+        return true;
+    }
+
+    NavGridSettings const& settings = sNavGridMgr.Settings();
+    NavGridStats const& stats = sNavGridMgr.GetStats();
+    uint64 const queries = stats.queries;
+    PSendSysMessage("Navigation grid: %u maps, %.1f MB mapped; %s decode cache of %u blocks; creature limit %u; wander step limit %.2f.",
+        sNavGridMgr.GetLoadedMapsCount(), sNavGridMgr.GetLoadedBytes() / 1048576.0, settings.cacheMode ? "one shared" : "a per-thread",
+        settings.cacheBlocks, sNavGridMgr.CreatureLimit(), sNavGridMgr.WanderStepLimit());
+    PSendSysMessage("Searches %llu: not complete %llu, unreachable end %llu (nearest spot %llu, too far %llu), capped %llu, repairs %llu.",
+        (unsigned long long)queries, (unsigned long long)stats.incomplete.load(), (unsigned long long)stats.unreachable.load(),
+        (unsigned long long)stats.nearSpot.load(), (unsigned long long)stats.nearRejected.load(), (unsigned long long)stats.capped.load(),
+        (unsigned long long)stats.repairs.load());
+    PSendSysMessage("Time %.1f ms in all, %.1f us per search, slowest %.2f ms; blocks decoded %llu.", stats.nanoseconds / 1e6,
+        queries ? stats.nanoseconds / 1e3 / queries : 0.0, stats.slowest / 1e6, (unsigned long long)stats.decodes.load());
+    return true;
+}
+
 bool ChatHandler::HandleMmapsPathCommand(char* args)
 {
     if (sNavGridMgr.IsActive() ? !sNavGridMgr.GetMap(GetSession()->GetPlayer()->GetMapId())
@@ -13853,8 +13878,9 @@ bool ChatHandler::HandleMmapsPathCommand(char* args)
 
     Movement::PointsArray const& pointPath = path.getPath();
     PSendSysMessage("%s's path to %s:", target->GetName(), player->GetName());
-    PSendSysMessage("Building: %s (%s)", useStraightPath ? "StraightPath" : useRaycast ? "Raycast" : "SmoothPath",
-        sNavGridMgr.IsActive() ? "navigation grid" : "Detour");
+    PSendSysMessage("Building: %s", useStraightPath ? "StraightPath" : useRaycast ? "Raycast" : "SmoothPath");
+    if (sNavGridMgr.IsActive())
+        PSendSysMessage("Engine: the navigation grid");
     PSendSysMessage("Result: %s - Length: %zu - Type: %u", (result ? "true" : "false"), pointPath.size(), path.getPathType());
 
     G3D::Vector3 const& start = path.getStartPosition();

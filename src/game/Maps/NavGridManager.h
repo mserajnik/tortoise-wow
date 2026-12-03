@@ -43,6 +43,21 @@ class NavGridTerrain : public NavGrid::TerrainSource
         std::unique_ptr<GridMap> m_grids[64][64];
 };
 
+// What the navigation grid's searches did since startup (all threads).
+struct NavGridStats
+{
+    std::atomic<uint64> queries{ 0 };       // path searches
+    std::atomic<uint64> incomplete{ 0 };    // of them not complete (incomplete or no path)
+    std::atomic<uint64> unreachable{ 0 };   // with an end the start cannot reach
+    std::atomic<uint64> nearSpot{ 0 };      // ended at the nearest reachable spot beyond FindWalkPoly's box
+    std::atomic<uint64> nearRejected{ 0 };  // whose nearest reachable spot needed too long a detour
+    std::atomic<uint64> capped{ 0 };        // creature searches stopped by Navigation.CreatureSearchLimit
+    std::atomic<uint64> repairs{ 0 };       // construction errors (the cell search after a funnel that failed)
+    std::atomic<uint64> decodes{ 0 };       // blocks decoded
+    std::atomic<uint64> nanoseconds{ 0 };   // time in the searches
+    std::atomic<uint64> slowest{ 0 };       // the slowest search, ns
+};
+
 // Loads the navigation grid of each map and transport model once and shares it with every thread and instance; gives
 // each thread its decode cache and its searcher.
 class NavGridManager
@@ -72,6 +87,10 @@ class NavGridManager
         uint32 GetLoadedMapsCount() const;
         size_t GetLoadedBytes() const;
 
+        // counts a finished path search: its time and the blocks it decoded
+        void Record(NavGrid::Searcher const& search, bool capped, uint64 nanoseconds, long decodes);
+        NavGridStats const& GetStats() const { return m_stats; }
+
     private:
         struct Entry
         {
@@ -91,6 +110,7 @@ class NavGridManager
         std::unordered_map<uint32, Entry> m_maps;
         std::unordered_map<uint32, Entry> m_models;
         std::unique_ptr<NavGrid::SharedCache> m_shared;
+        NavGridStats m_stats;
 };
 
 #define sNavGridMgr NavGridManager::Instance()

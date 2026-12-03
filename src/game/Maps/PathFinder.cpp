@@ -26,6 +26,7 @@
 #include "Transport.h"
 
 #include <array>
+#include <chrono>
 #include <tuple>
 
 #include "Detour/Include/DetourCommon.h"
@@ -241,12 +242,14 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     search.cornersOnly = m_useStraightPath;
     if (m_wander)
         search.stepLimit = sNavGridMgr.WanderStepLimit();
+    bool capped = false;
     if (!m_uncapped && m_sourceUnit->GetTypeId() == TYPEID_UNIT)
     {
         if (uint32 const cap = sNavGridMgr.CreatureLimit())
         {
             search.lim.coarse = int(cap);
             search.lim.retry = 0;
+            capped = true;
         }
     }
 
@@ -288,7 +291,11 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
             m_type = PATHFIND_INCOMPLETE;
     }
 
+    long const decodes = search.m->cache.decodes;
+    auto const started = std::chrono::steady_clock::now();
     search.run();
+    sNavGridMgr.Record(search, capped, uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()),
+        search.m->cache.decodes - decodes);
 
     // by now we know what type of path we can get (a path cut by setPathLengthLimit stays complete, one cut because
     // its corners need more than MAX_POINT_PATH_LENGTH points does not)
