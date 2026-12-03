@@ -808,6 +808,7 @@ void World::LoadConfigSettingsCommonPart(bool reload)
     setConfig(CONFIG_UINT32_NAVIGATION_CREATURE_WORK, "Navigation.CreatureWorkLimit", 60000);
     setConfig(CONFIG_UINT32_NAVIGATION_PLAYER_WORK, "Navigation.PlayerWorkLimit", 60000);
     setConfig(CONFIG_UINT32_NAVIGATION_QUERY_LOG_US, "Navigation.QueryLog", 0);
+    setConfigMinMax(CONFIG_UINT32_NAVIGATION_QUERY_MEMO, "Navigation.QueryMemo", 1024, 0, 4096);
     setConfig(CONFIG_BOOL_NAVIGATION_QUERY_LOG_INCOMPLETE, "Navigation.QueryLogIncomplete", false);
     setConfigMinMax(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL, "Navigation.StatsInterval", 0, 0, 3600);
     std::string navLogsDir = sConfig.GetStringDefault("LogsDir", "");
@@ -829,6 +830,7 @@ void World::LoadConfigSettingsCommonPart(bool reload)
         navigation.wanderStepLimit = getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT);
         navigation.creatureWork = getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_WORK);
         navigation.playerWork = getConfig(CONFIG_UINT32_NAVIGATION_PLAYER_WORK);
+        navigation.queryMemo = getConfig(CONFIG_UINT32_NAVIGATION_QUERY_MEMO);
         navigation.queryLogUs = getConfig(CONFIG_UINT32_NAVIGATION_QUERY_LOG_US);
         navigation.queryLogIncomplete = getConfig(CONFIG_BOOL_NAVIGATION_QUERY_LOG_INCOMPLETE);
         navigation.logsDir = navLogsDir;
@@ -844,6 +846,7 @@ void World::LoadConfigSettingsCommonPart(bool reload)
         navigation.wanderStepLimit = getConfig(CONFIG_FLOAT_NAVIGATION_WANDER_STEP_LIMIT);
         navigation.creatureWork = getConfig(CONFIG_UINT32_NAVIGATION_CREATURE_WORK);
         navigation.playerWork = getConfig(CONFIG_UINT32_NAVIGATION_PLAYER_WORK);
+        navigation.queryMemo = getConfig(CONFIG_UINT32_NAVIGATION_QUERY_MEMO);
         navigation.queryLogUs = getConfig(CONFIG_UINT32_NAVIGATION_QUERY_LOG_US);
         navigation.queryLogIncomplete = getConfig(CONFIG_BOOL_NAVIGATION_QUERY_LOG_INCOMPLETE);
         navigation.logsDir = navLogsDir;

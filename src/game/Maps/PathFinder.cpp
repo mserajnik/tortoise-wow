@@ -243,6 +243,10 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     search.liveStart = true;
     search.endInclude = uint16(m_targetAllowedFlags);
     search.maxPoints = MAX_POINT_PATH_LENGTH;
+    // points at most 8 yd apart, as Detour's smooth path spaces them (2 to 8 yd): a longer path is cut at the
+    // MAX_POINT_PATH_LENGTH points and incomplete, as Detour's is at its corridor and point limits (TortoiseBots takes
+    // a gap of more than 11 yd between points for a broken route)
+    search.maxStep = 8.0f;
     if (m_pointPathLimit < MAX_POINT_PATH_LENGTH)
         search.maxLength = m_pointPathLimit * SMOOTH_PATH_STEP_SIZE;
     search.cornersOnly = m_useStraightPath;
@@ -298,6 +302,7 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
         if (st.workLimited) flags[nf++] = 'W';
         if (st.workCut) flags[nf++] = 'X';
         if (st.pointsCut) flags[nf++] = 'P';
+        if (st.memo) flags[nf++] = 'M';
         if (!nf) flags[nf++] = '-';
         flags[nf] = 0;
         Unit* const unit = const_cast<Unit*>(m_sourceUnit);
@@ -319,8 +324,16 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     };
 
     NavGrid::V3 const from = { startPos.x, startPos.y, startPos.z }, to = { endPos.x, endPos.y, endPos.z };
-    if (!search.prepare(from, to))
+    // a repeat of a recent query with the same inputs takes its stored result (the memo)
+    search.memoSize = int(sNavGridMgr.QueryMemoSize());
+    bool prepared;
+    bool const memoHit = search.memoLookup(from, to, prepared);
+    if (!memoHit)
+        prepared = search.prepare(from, to);
+    if (!prepared)
     {
+        if (!memoHit)
+            search.memoStore(false);
         // we have a hole in our grid
         // make shortcut path and mark it as NOPATH ( with flying exception )
         bool const noStart = !search.start().ok(), noEnd = !search.end().ok();
@@ -361,7 +374,11 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
     long const decodes = search.m->cache.decodes;
     long const lookups = search.m->cache.lookups;
     auto const started = std::chrono::steady_clock::now();
-    search.run();
+    if (!memoHit)
+    {
+        search.run();
+        search.memoStore(true);
+    }
     sNavGridMgr.Record(search, capped, uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()),
         search.m->cache.decodes - decodes, search.m->cache.lookups - lookups);
 

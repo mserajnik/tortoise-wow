@@ -140,7 +140,7 @@ void Flush()
     NavGridStats const& ng = sNavGridMgr.GetStats();
     fprintf(g_file, "T %lld uptime=%u rss_kb=%llu hwm_kb=%llu cpu_user_ms=%lld cpu_sys_ms=%lld sessions=%u players=%d creatures=%d engine=%u"
         " ng_queries=%llu ng_incomplete=%llu ng_unreachable=%llu ng_near=%llu ng_near_rejected=%llu ng_capped=%llu ng_repairs=%llu"
-        " ng_decodes=%llu ng_lookups=%llu ng_ns=%llu ng_slowest_ns=%llu ng_local_repairs=%llu ng_work_limited=%llu ng_work=%llu\n",
+        " ng_decodes=%llu ng_lookups=%llu ng_ns=%llu ng_slowest_ns=%llu ng_local_repairs=%llu ng_work_limited=%llu ng_work=%llu ng_memo_hits=%llu\n",
         unixTime, sWorld.GetUptime(), (unsigned long long)StatusKb("VmRSS:"), (unsigned long long)StatusKb("VmHWM:"),
         (long long)usage.ru_utime.tv_sec * 1000 + usage.ru_utime.tv_usec / 1000,
         (long long)usage.ru_stime.tv_sec * 1000 + usage.ru_stime.tv_usec / 1000,
@@ -149,7 +149,7 @@ void Flush()
         (unsigned long long)ng.nearSpot.load(), (unsigned long long)ng.nearRejected.load(), (unsigned long long)ng.capped.load(),
         (unsigned long long)ng.repairs.load(), (unsigned long long)ng.decodes.load(), (unsigned long long)ng.lookups.load(),
         (unsigned long long)ng.nanoseconds.load(), (unsigned long long)ng.slowest.load(), (unsigned long long)ng.localRepairs.load(),
-        (unsigned long long)ng.workLimited.load(), (unsigned long long)ng.work.load());
+        (unsigned long long)ng.workLimited.load(), (unsigned long long)ng.work.load(), (unsigned long long)ng.memoHits.load());
     for (auto const& [name, s] : series)
     {
         fprintf(g_file, "S %lld %s n=%llu sum_ns=%llu max_ns=%llu h=", unixTime, name.c_str(),

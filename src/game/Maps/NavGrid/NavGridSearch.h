@@ -63,6 +63,7 @@ struct SearchStats
     long localRepairs = 0, nearCells = 0, links = 0;
     bool workLimited = false;  // the work limit stopped a step of the query
     bool workCut = false;      // the work limit cut the path's points
+    bool memo = false;         // the result came from the memo of recent queries
     long work = 0;             // the query's work, in units (Searcher::W_*)
     long ns[T_MAX] = {};       // time per step, with timing on
 };
@@ -166,9 +167,14 @@ public:
     bool useOffMesh = true;       // false: the off-mesh links (offmesh.txt, spawn exits) are not taken (the generator's report)
     bool cornersOnly = false;     // points at the corners only (PathFinder's straight path)
     int maxPoints = 0;            // longer steps so the points fit, then cut (0: no limit)
+    float maxStep = 0;            // the longest step maxPoints may stretch to, yd; a path that needs more points is cut
+                                  // at maxPoints and incomplete (0: no limit)
     float maxLength = 0;          // the path is cut after this length along the ground, yd (0: no limit)
     float stepLimit = 0;          // the wander step rule: the largest rise onto a model level, yd (0: off)
-    int unreachableLimit = 256;   // node limit when the end lies in another component and nothing of the start's is near it
+    // piece limit of the search toward an end in another component when nothing of the start's lies near it: Detour's
+    // node pool (MoveMap.cpp, 2,048), so the path makes about the progress toward the end that Detour's partial path
+    // makes (256 left a unit a few yards from its start)
+    int unreachableLimit = 2048;
     int cellLimit = 65536;
     // The work limit of the whole query, in work units (0: none). Every step counts its work against it: locating the
     // ends, the nearest reachable spot, the coarse search, the piece searches, the cell searches of a repair, the
@@ -223,9 +229,10 @@ public:
         useOffMesh = true;
         cornersOnly = false;
         maxPoints = 0;
+        maxStep = 0;
         maxLength = 0;
         stepLimit = 0;
-        unreachableLimit = 256;
+        unreachableLimit = 2048;
         cellLimit = 65536;
         workLimit = 0;
         timing = false;
@@ -1369,7 +1376,11 @@ public:
         }
         cornerLength = total;
         if (maxPoints > 0 && !cornersOnly && need > maxPoints)
+        {
             stepNow = std::max(pointStep, total / (float)std::max(1, maxPoints - (int)corners.size() - 1));
+            if (maxStep > 0)
+                stepNow = std::min(stepNow, std::max(pointStep, maxStep));
+        }
         std::vector<Step> cells;
         for (size_t i = 1; i < corners.size() && !cut; ++i)
         {
@@ -1809,11 +1820,109 @@ public:
     // prepare and run; false when the start or the end has no level (kind PK_NOPATH)
     bool find(const V3& from, const V3& to)
     {
-        const bool ok = prepare(from, to);
-        if (ok)
-            run();
+        bool ok;
+        if (!memoLookup(from, to, ok))
+        {
+            ok = prepare(from, to);
+            if (ok)
+                run();
+            memoStore(ok);
+        }
         m->endQuery();
         return ok;
+    }
+
+    // ---------------------------------------------------------------- the memo of recent queries
+    // A query's result is a function of the grid and of its inputs alone (the start, the end and every option), so a
+    // query repeated with the same inputs gets the stored result of the first. memoSize slots per searcher, one slot per
+    // hash of the inputs; a result the work limit stopped is not stored, since the work counts the blocks decoded, which
+    // depend on the decode cache.
+    int memoSize = 0;
+    long memoHits = 0;
+    struct MemoKey
+    {
+        uint32_t uid;
+        float from[3], to[3];
+        uint16_t include, exclude, endInclude;
+        uint8_t liveEnd, liveStart, useOffMesh, cornersOnly;
+        int maxPoints, unreachableLimit, cellLimit, coarse, pieces, corridor, retry;
+        float maxLength, stepLimit, pointStep, maxStep;
+        long workLimit;
+    };
+    struct MemoSlot
+    {
+        bool used = false, prepared = false, reached = false;
+        MemoKey key;
+        Loc s, e;
+        float startDist = 0, endDist = 0, length = 0;
+        int kind = 0;
+        std::vector<V3> points;
+        SearchStats st;
+    };
+    std::vector<MemoSlot> memo;
+    MemoKey memoKey_{};
+    size_t memoSlot_ = 0;
+
+    // true with the stored result in place (and the query begun) when the same inputs were searched before
+    bool memoLookup(const V3& from, const V3& to, bool& prepared)
+    {
+        if (memoSize <= 0)
+            return false;
+        if ((int)memo.size() != memoSize)
+            memo.assign((size_t)memoSize, MemoSlot());
+        MemoKey& k = memoKey_;
+        memset(&k, 0, sizeof(k));
+        k.uid = m->map.uid;
+        k.from[0] = from.x; k.from[1] = from.y; k.from[2] = from.z;
+        k.to[0] = to.x; k.to[1] = to.y; k.to[2] = to.z;
+        k.include = flt.include; k.exclude = flt.exclude; k.endInclude = endInclude;
+        k.liveEnd = liveEnd; k.liveStart = liveStart; k.useOffMesh = useOffMesh; k.cornersOnly = cornersOnly;
+        k.maxPoints = maxPoints; k.unreachableLimit = unreachableLimit; k.cellLimit = cellLimit;
+        k.coarse = lim.coarse; k.pieces = lim.pieces; k.corridor = lim.corridor; k.retry = lim.retry;
+        k.maxLength = maxLength; k.stepLimit = stepLimit; k.pointStep = pointStep; k.maxStep = maxStep;
+        k.workLimit = workLimit;
+        uint64_t h = 1469598103934665603ull;
+        const uint8_t* b = (const uint8_t*)&k;
+        for (size_t i = 0; i < sizeof(k); ++i)
+            h = (h ^ b[i]) * 1099511628211ull;
+        memoSlot_ = (size_t)(h % (uint64_t)memo.size());
+        MemoSlot& sl = memo[memoSlot_];
+        if (!sl.used || memcmp(&sl.key, &k, sizeof(k)))
+            return false;
+        m->beginQuery();
+        decodes0_ = m->cache.decodes + m->cache.heightDecodes;
+        s_ = sl.s;
+        e_ = sl.e;
+        startDist = sl.startDist;
+        endDist = sl.endDist;
+        length = sl.length;
+        kind = sl.kind;
+        points = sl.points;
+        st = sl.st;
+        reachedGoal = sl.reached;
+        prepared = sl.prepared;
+        st.memo = true;
+        ++memoHits;
+        return true;
+    }
+    // stores the query just searched (memoLookup computed its key)
+    void memoStore(bool prepared)
+    {
+        if (memoSize <= 0 || (int)memo.size() != memoSize || st.workLimited || st.workCut)
+            return;
+        MemoSlot& sl = memo[memoSlot_];
+        sl.used = true;
+        sl.key = memoKey_;
+        sl.prepared = prepared;
+        sl.reached = reachedGoal;
+        sl.s = s_;
+        sl.e = e_;
+        sl.startDist = startDist;
+        sl.endDist = endDist;
+        sl.length = length;
+        sl.kind = kind;
+        sl.points = points;
+        sl.st = st;
     }
 
     void finish()

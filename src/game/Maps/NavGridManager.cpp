@@ -98,6 +98,7 @@ void NavGridManager::Reconfigure(NavGridSettings const& settings)
     m_wanderStepLimit.store(settings.wanderStepLimit, std::memory_order_relaxed);
     m_creatureWork.store(settings.creatureWork, std::memory_order_relaxed);
     m_playerWork.store(settings.playerWork, std::memory_order_relaxed);
+    m_queryMemo.store(std::min<uint32>(settings.queryMemo, 4096), std::memory_order_relaxed);
     m_queryLogUs.store(settings.queryLogUs, std::memory_order_relaxed);
     m_queryLogIncomplete.store(settings.queryLogIncomplete, std::memory_order_relaxed);
     bool const logOn = settings.queryLogUs || settings.queryLogIncomplete;
@@ -232,6 +233,13 @@ NavGrid::Searcher& NavGridManager::GetSearcher(NavGrid::MapData const& grid)
 void NavGridManager::Record(NavGrid::Searcher const& search, bool capped, uint64 nanoseconds, long decodes, long lookups)
 {
     ++m_stats.queries;
+    if (search.st.memo)
+    {
+        // a stored result: no search ran
+        ++m_stats.memoHits;
+        m_stats.nanoseconds += nanoseconds;
+        return;
+    }
     if (search.kind != NavGrid::PK_NORMAL)
         ++m_stats.incomplete;
     if (search.st.unreachable)

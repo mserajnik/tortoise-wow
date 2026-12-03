@@ -27,6 +27,7 @@ struct NavGridSettings
     float wanderStepLimit = 0.0f;  // the wander step rule's largest rise onto a model, yd (0: off)
     uint32 creatureWork = 0;       // the work limit of a creature's query (pets included) and of a walk query (0: none)
     uint32 playerWork = 0;         // the work limit of a player's or bot's query (0: none)
+    uint32 queryMemo = 0;          // the memo of recent queries per thread, slots (0: none)
     uint32 queryLogUs = 0;         // queries of at least this many microseconds go to navquery.log (0: none)
     bool queryLogIncomplete = false;  // every player or bot query that does not reach its end goes there too
     std::string logsDir;           // the folder of navquery.log
@@ -61,6 +62,7 @@ struct NavGridStats
     std::atomic<uint64> repairs{ 0 };       // construction errors (the cell search after a funnel that failed)
     std::atomic<uint64> localRepairs{ 0 };  // funnel segments a restricted filter stopped, repaired by a local cell search
     std::atomic<uint64> workLimited{ 0 };   // queries the work limit stopped
+    std::atomic<uint64> memoHits{ 0 };      // queries answered by the memo of recent queries
     std::atomic<uint64> work{ 0 };          // work units of all queries
     std::atomic<uint64> decodes{ 0 };       // blocks decoded
     std::atomic<uint64> lookups{ 0 };       // blocks looked up in the decode cache (the hits are lookups - decodes)
@@ -83,6 +85,7 @@ class NavGridManager
         float WanderStepLimit() const { return m_wanderStepLimit.load(std::memory_order_relaxed); }
         uint32 CreatureWorkLimit() const { return m_creatureWork.load(std::memory_order_relaxed); }
         uint32 PlayerWorkLimit() const { return m_playerWork.load(std::memory_order_relaxed); }
+        uint32 QueryMemoSize() const { return m_queryMemo.load(std::memory_order_relaxed); }
         // the query log (navquery.log): the threshold in microseconds (0: off unless incomplete player queries are logged)
         uint32 QueryLogUs() const { return m_queryLogUs.load(std::memory_order_relaxed); }
         bool QueryLogIncomplete() const { return m_queryLogIncomplete.load(std::memory_order_relaxed); }
@@ -121,6 +124,7 @@ class NavGridManager
         std::atomic<float> m_wanderStepLimit{ 0.0f };
         std::atomic<uint32> m_creatureWork{ 0 };
         std::atomic<uint32> m_playerWork{ 0 };
+        std::atomic<uint32> m_queryMemo{ 0 };
         std::atomic<uint32> m_queryLogUs{ 0 };
         std::atomic<bool> m_queryLogIncomplete{ false };
         std::atomic<bool> m_queryLogOn{ false };

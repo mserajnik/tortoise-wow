@@ -246,6 +246,14 @@ Navigation.CreatureSearchLimit = 4096
 Navigation.CreatureWorkLimit = 60000
 Navigation.PlayerWorkLimit = 60000
 
+# Navigation.QueryMemo. Results of recent path searches each thread keeps, by the search's inputs (start, end,
+#     filter, limits and options): a search repeated with the same inputs takes the stored result, which is the result
+#     the search would give again, since the navigation grid does not change while the server runs. 0 = none.
+#     A slot holds one path (up to 256 points, about 3 KB); the bots' searches all run in the world thread.
+#     Default: 1024
+
+Navigation.QueryMemo = 1024
+
 # Navigation.QueryLog, Navigation.QueryLogIncomplete. Write one line per path search to navquery.log in the logs
 #     folder: every search of at least QueryLog microseconds or with a repair, and with QueryLogIncomplete every
 #     player's or bot's search that does not reach its end (the start, end, filter, limits, result, work per step,
