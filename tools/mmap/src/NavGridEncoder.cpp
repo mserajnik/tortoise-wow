@@ -1262,7 +1262,10 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                     }
                     pieceComp2[p] = (uint16_t)it->second;
                 }
-                std::stable_sort(tw.adj.begin(), tw.adj.end(), [](const std::pair<uint32_t, AdjRec>& a, const std::pair<uint32_t, AdjRec>& b) { return a.first < b.first; });
+                // by piece, then by the link itself: the neighbours' threads append their links in any order
+                std::sort(tw.adj.begin(), tw.adj.end(), [](const std::pair<uint32_t, AdjRec>& a, const std::pair<uint32_t, AdjRec>& b) {
+                    return a.first != b.first ? a.first < b.first : a.second.v < b.second.v;
+                });
                 std::vector<uint32_t> adjStart(n + 1, 0);
                 std::vector<AdjPacked> adj;
                 adj.reserve(tw.adj.size());
@@ -1405,12 +1408,31 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                     blob.push_back(0);
                 th2.blobSize = (uint32_t)blob.size();
                 th2.flags = hdr[3];
+                // the sparse block table: the bitmap of the blocks that are not empty, the set bits before each word,
+                // their entries
+                std::vector<uint64_t> present(BITMAP_WORDS, 0);
+                std::vector<BlockEntry> dense;
+                for (int bi = 0; bi < NBLOCKS; ++bi)
+                    if (entries[bi].type() != BT_EMPTY)
+                    {
+                        present[bi >> 6] |= 1ull << (bi & 63);
+                        dense.push_back(entries[bi]);
+                    }
+                std::vector<uint32_t> rank((BITMAP_WORDS * 4 + 7) / 8 * 2, 0);
+                for (int w = 0, c = 0; w < BITMAP_WORDS; ++w)
+                {
+                    rank[w] = (uint32_t)c;
+                    c += popcount64(present[w]);
+                }
+                th2.nBlocks = (uint32_t)dense.size();
                 char out[256];
                 // written as a part file; the verify renames it or deletes it
                 snprintf(out, sizeof(out), "%s/%s_%02d_%02d.ngt.part", E.outDir.c_str(), E.name.c_str(), key.first + 32, key.second + 32);
                 FILE* g = fopen(out, "wb");
                 fwrite(&th2, sizeof(th2), 1, g);
-                fwrite(entries.data(), sizeof(BlockEntry), NBLOCKS, g);
+                fwrite(present.data(), 8, present.size(), g);
+                fwrite(rank.data(), 4, rank.size(), g);
+                fwrite(dense.data(), sizeof(BlockEntry), dense.size(), g);
                 fwrite(blob.data(), 1, blob.size(), g);
                 fclose(g);
                 std::lock_guard<std::mutex> lg(sm);
@@ -1422,8 +1444,8 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                 T.offBytes += otab.size() * sizeof(OffRec);
                 T.coarseBytes += tw.crec.size() * sizeof(CoarseRec) + cadjStart.size() * 4 + cadj.size() * sizeof(CoarseLink) + tw.coarse.size() * 2;
                 T.coarse += tw.nCoarse;
-                T.entryBytes += NBLOCKS * sizeof(BlockEntry);
-                T.fileBytes += sizeof(th2) + NBLOCKS * sizeof(BlockEntry) + blob.size();
+                T.entryBytes += blockTableBytes(th2.nBlocks);
+                T.fileBytes += sizeof(th2) + blockTableBytes(th2.nBlocks) + blob.size();
                 written.push_back(out);
             }
         });
@@ -1435,6 +1457,9 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
     std::vector<long> tileErrors(written.size(), 0);
     if (E.verify)
     {
+        // the server's terrain heights the derived levels repeat, read once for all verify threads
+        FileTerrain verifyTerrain;
+        verifyTerrain.load(E.mapsDir, E.map);
         std::atomic<size_t> vn(0);
         std::vector<std::thread> vt;
         std::map<std::pair<int, int>, std::string> dumpOf;
@@ -1448,11 +1473,11 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                     if (wi >= written.size())
                         break;
                     Stats st;
-                    MapB mb;
-                    mb.setLinkMax(16);
-                    mb.map = E.map;
-                    mb.terr.dir = E.mapsDir;
-                    mb.terr.map = E.map;
+                    MapData md;
+                    md.map = E.map;
+                    md.terr = &verifyTerrain;
+                    LocalCache cache(1 << 30);
+                    View mb(md, cache);
                     auto t = std::make_unique<TileB>();
                     if (!t->load(written[wi], false))
                     {
@@ -1461,7 +1486,7 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                     }
                     const TileB* tp = t.get();
                     const int tix = tp->h.tix, tiz = tp->h.tiz;
-                    mb.tiles[tix + 32][tiz + 32] = std::move(t);
+                    md.tiles[tix + 32][tiz + 32] = std::move(t);
                     Dump d;
                     const auto dp = dumpOf.find({ tix, tiz });
                     if (dp == dumpOf.end() || !d.read(dp->second))
@@ -1478,7 +1503,10 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                     for (int j = 0; j < TILE_CELLS; ++j)
                     {
                         if ((j & 15) == 0)
-                            mb.clearDecoded();
+                        {
+                            cache.clear();
+                            mb.beginQuery();
+                        }
                         for (int i = 0; i < TILE_CELLS; ++i)
                         {
                             CellRef r = mb.cell(GX0 + i, GZ0 + j);
@@ -1492,7 +1520,7 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                                 const DLevel& L = o.L(i, j, k);
                                 st.verifyLevels++;
                                 bool ok = mb.area(r, k) == storedArea(L);
-                                ok = ok && MapB::pieceId(r, k) == (uint32_t)piece[o.s(i, j) + k];
+                                ok = ok && View::pieceId(r, k) == (uint32_t)piece[o.s(i, j) + k];
                                 if (i > 0)
                                     ok = ok && mb.link(GX0 + i, GZ0 + j, r, k, 0) == (L.con[0] == 0xff ? -1 : (int)L.con[0]);
                                 if (j > 0)

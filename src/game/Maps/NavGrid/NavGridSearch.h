@@ -1,9 +1,9 @@
 // The navigation grid's path search: locate a point as FindWalkPoly does, the components, the straight walk, the
-// coarse search, the piece search inside the coarse corridor, the funnel and the points; the wander point.
+// coarse search, the piece search inside the coarse corridor, the funnel and the points; the nearest reachable spot
+// for an end the start cannot reach; the walk along a ray (wander points, walk-hit positions).
 #pragma once
 #include "NavGridMap.h"
 #include <algorithm>
-#include <chrono>
 
 namespace NavGrid
 {
@@ -27,7 +27,7 @@ struct Filter
         static const uint8_t rep[7] = { 1, 3, 5, 6, 7, 8, 0 };
         return allowed(rep[g < 7 ? g : 6]);
     }
-    // a piece's group set: some of its levels allowed / all of them
+    // a piece's group set: some of its levels allowed
     bool maskAny(uint8_t mask) const
     {
         for (int g = 0; g < 7; ++g)
@@ -35,22 +35,25 @@ struct Filter
                 return true;
         return false;
     }
-    bool maskAll(uint8_t mask) const
-    {
-        for (int g = 0; g < 7; ++g)
-            if ((mask >> g & 1) && !groupAllowed((uint8_t)g))
-                return false;
-        return true;
-    }
+};
+
+// The node limits of one query. A creature's search is capped (Navigation.CreatureSearchLimit): its coarse search stops
+// at the cap and no second search follows, so the path ends incomplete toward the target, as Detour's does at its node
+// limit.
+struct Limits
+{
+    int coarse = 16384;    // coarse nodes
+    int pieces = 4096;     // pieces of a search without a coarse corridor
+    int corridor = 65536;  // pieces of a search inside the coarse corridor
+    int retry = 16384;     // pieces of the second, greedier search when the first ran out (0: none)
 };
 
 struct SearchStats
 {
-    long expUniform = 0;
     long losSteps = 0, losCalls = 0, pieceNodes = 0, pieceExpanded = 0, cellNodes = 0, cellExpanded = 0, repairs = 0;
     bool straight = false, pieceLimit = false, cellLimit = false, unreachable = false, retried = false, coarseFallback = false;
     long coarseExpanded = 0;
-    bool coarseFound = false;
+    bool coarseFound = false, coarseLimit = false, nearSearch = false, nearRejected = false, truncated = false, pointsCut = false;
     int corridor = 0, corners = 0;
 };
 
@@ -129,39 +132,64 @@ struct StampMap
     }
 };
 
+// One thread's search. It keeps its tables between queries; bind it to a map's view before each query.
 class Searcher
 {
 public:
-    MapB& m;
+    // the radius round an unreachable end in which the nearest reachable spot is looked for, yd
+    static constexpr float NEAR_RADIUS = 30.0f;
+    // the way to the nearest reachable spot may be at most this factor times the straight distance to it plus
+    // NEAR_EXTRA yd; a longer detour falls back to the search toward the end
+    static constexpr float NEAR_FACTOR = 2.0f, NEAR_EXTRA = 20.0f;
+
+    View* m = nullptr;
     Filter flt;
-    int mode = 0;
-    int pieceLimit = 4096;
-    float hWeight = 1.0f;     // heuristic weight of the node search (1: admissible)
-    int unreachableLimit = 256; // node limit when the end lies in another component and nothing of the start's is near it
+    Limits lim;
+    float pointStep = 4.0f;       // yd between points along a segment
+    // the query's options; prepare() keeps them
+    uint16_t endInclude = 0;      // more areas the end may be located on (Detour's target flags)
+    bool liveEnd = false;         // locate the end with the include flags only, as PathFinder does; an end the filter
+                                  // excludes is then an end the start cannot reach
+    bool useOffMesh = true;       // false: the off-mesh links (offmesh.txt, spawn exits) are not taken (the generator's report)
+    bool cornersOnly = false;     // points at the corners only (PathFinder's straight path)
+    int maxPoints = 0;            // longer steps so the points fit, then cut (0: no limit)
+    float maxLength = 0;          // the path is cut after this length along the ground, yd (0: no limit)
+    float stepLimit = 0;          // the wander step rule: the largest rise onto a model level, yd (0: off)
+    int unreachableLimit = 256;   // node limit when the end lies in another component and nothing of the start's is near it
     int cellLimit = 65536;
-    float pointStep = 4.0f;  // yd
+
     SearchStats st;
     std::vector<V3> points;
     int kind = 0;
     float length = 0;
+    float startDist = 0, endDist = 0;  // from the query's points to the levels located for them, yd
     long constructionErrors = 0;
-    int limitNow = 4096;
-    int retryLimit = 16384;
-    float retryWeight = 2.0f;
-    bool fltAll = true;
-    // diagnostics of the last walk that did not arrive
-    int failGX = 0, failGZ = 0, failK = 0, failDir = 0, failWhy = 0;
-    float failT = 1.0f;  // the segment parameter of the crossing that stopped the walk
-    std::vector<Loc> lastCorners;
-    // time per phase over all queries (ns): locate, straight walk, piece search, funnel, emit (walks and points)
-    double tLocate = 0, tStraight = 0, tPiece = 0, tFunnel = 0, tEmit = 0;
-    static double nowNs() { return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    long localRepairs = 0, localRepairFails = 0;
 
-    explicit Searcher(MapB& mb) : m(mb) {}
+    void bind(View& v) { m = &v; }
+    // the query options back to their defaults
+    void resetOptions()
+    {
+        flt = Filter();
+        lim = Limits();
+        pointStep = 4.0f;
+        endInclude = 0;
+        liveEnd = false;
+        useOffMesh = true;
+        cornersOnly = false;
+        maxPoints = 0;
+        maxLength = 0;
+        stepLimit = 0;
+        unreachableLimit = 256;
+        cellLimit = 65536;
+    }
 
     // ---------------------------------------------------------------- start and end
-    Loc locate(const V3& p, float zSearch = 10.0f, uint32_t wantComp = 0xffffffff)
+    // The level nearest to p within FindWalkPoly's box (5 yd across, zSearch up and down) that f allows (and of
+    // component wantComp, when given); dist gets its distance.
+    Loc locate(const V3& p, const Filter& f, float zSearch = 10.0f, uint32_t wantComp = NO_COMP, float* dist = nullptr)
     {
+        const bool fAll = f.all();
         Loc best;
         const double X = p.y / CELL + GOFF, Z = p.x / CELL + GOFF;
         const int cx = (int)floor(X), cz = (int)floor(Z);
@@ -183,17 +211,16 @@ public:
                     const float across = (float)(hypot(qx - X, qz - Z) * CELL);
                     if (across > bd || across > 5.0f)
                         continue;
-                    CellRef c = m.cell(gx, gz);
+                    CellRef c = m->cell(gx, gz);
                     if (!c.n)
                         continue;
                     for (int k = 0; k < c.n; ++k)
                     {
-                        if (!fltAll && !flt.allowed(m.area(c, k)))
+                        if (!fAll && !f.allowed(m->area(c, k)))
                             continue;
-                        if (wantComp != 0xffffffff &&
-                            ((flt.exclude & NAV_STEEP_SLOPES) ? m.comp2(c, k) : m.comp(c, k)) != wantComp)
+                        if (wantComp != NO_COMP && ((flt.exclude & NAV_STEEP_SLOPES) ? m->comp2(c, k) : m->comp(c, k)) != wantComp)
                             continue;
-                        const float t = m.height(gx, gz, c, k);
+                        const float t = m->height(gx, gz, c, k);
                         if (fabsf(t - p.z) > zSearch)
                             continue;
                         const float d = sqrtf(across * across + (t - p.z) * (t - p.z));
@@ -208,8 +235,85 @@ public:
                     }
                 }
         }
-        if (best.k >= 0 && wantComp == 0xffffffff && bt > p.z + 3.0f)
+        if (best.k >= 0 && wantComp == NO_COMP && bt > p.z + 3.0f)
             best.k = -1;
+        if (best.k >= 0)
+        {
+            best.X = (float)std::min(std::max(X, (double)best.GX + 0.01), best.GX + 0.99);
+            best.Z = (float)std::min(std::max(Z, (double)best.GZ + 0.01), best.GZ + 0.99);
+            if (dist)
+                *dist = bd;
+        }
+        return best;
+    }
+
+    // The level of component want nearest to p (3D) within NEAR_RADIUS across, at any height, that the filter allows;
+    // blocks whose pieces hold no level of the component are skipped whole.
+    Loc nearestReachable(const V3& p, uint32_t want, bool second)
+    {
+        Loc best;
+        if (want == NO_COMP)
+            return best;
+        const bool fAll = flt.all();
+        const double X = p.y / CELL + GOFF, Z = p.x / CELL + GOFF;
+        if (X < 0 || Z < 0)
+            return best;
+        const int cbx = (int)floor(X) >> 4, cbz = (int)floor(Z) >> 4;
+        const double blockYd = BLOCK * CELL;
+        const int R = (int)ceil(NEAR_RADIUS / blockYd);
+        float bd = 1e30f;
+        for (int r = 0; r <= R; ++r)
+        {
+            if (r > 0 && (r - 1) * blockYd > bd)
+                break;
+            for (int dz = -r; dz <= r; ++dz)
+                for (int dx = -r; dx <= r; ++dx)
+                {
+                    if (std::max(abs(dx), abs(dz)) != r)
+                        continue;
+                    const int bx = cbx + dx, bz = cbz + dz;
+                    if (bx < 0 || bz < 0)
+                        continue;
+                    // the block's square, in cells
+                    const double qx = std::min(std::max(X, (double)(bx * BLOCK)), (double)(bx * BLOCK + BLOCK)),
+                                 qz = std::min(std::max(Z, (double)(bz * BLOCK)), (double)(bz * BLOCK + BLOCK));
+                    const float bAcross = (float)(hypot(qx - X, qz - Z) * CELL);
+                    if (bAcross > bd || bAcross > NEAR_RADIUS)
+                        continue;
+                    const TileB* t = m->map.tile(bx * BLOCK, bz * BLOCK);
+                    if (!t)
+                        continue;
+                    const BlockEntry* be = t->entry((bx % BLOCKS) + (bz % BLOCKS) * BLOCKS);
+                    if (!be || !blockHolds(t, be, want, second))
+                        continue;
+                    for (int j = 0; j < BLOCK; ++j)
+                        for (int i = 0; i < BLOCK; ++i)
+                        {
+                            const int gx = bx * BLOCK + i, gz = bz * BLOCK + j;
+                            const double cx = std::min(std::max(X, (double)gx), gx + 1.0), cz = std::min(std::max(Z, (double)gz), gz + 1.0);
+                            const float across = (float)(hypot(cx - X, cz - Z) * CELL);
+                            if (across > bd || across > NEAR_RADIUS)
+                                continue;
+                            CellRef c = m->cell(gx, gz);
+                            for (int k = 0; k < c.n; ++k)
+                            {
+                                if ((second ? m->comp2(c, k) : m->comp(c, k)) != want)
+                                    continue;
+                                if (!fAll && !flt.allowed(m->area(c, k)))
+                                    continue;
+                                const float h = m->height(gx, gz, c, k);
+                                const float d = sqrtf(across * across + (h - p.z) * (h - p.z));
+                                if (d < bd)
+                                {
+                                    bd = d;
+                                    best.GX = gx;
+                                    best.GZ = gz;
+                                    best.k = k;
+                                }
+                            }
+                        }
+                }
+        }
         if (best.k >= 0)
         {
             best.X = (float)std::min(std::max(X, (double)best.GX + 0.01), best.GX + 0.99);
@@ -218,18 +322,54 @@ public:
         return best;
     }
 
+    // a block holds a level of component want: one of its pieces is of it
+    static bool blockHolds(const TileB* t, const BlockEntry* be, uint32_t want, bool second)
+    {
+        if (be->single())
+            return View::compOfPiece(t, be->ref, second) == want;
+        const uint8_t* L = t->lists + (be->ref & 0x7fffffff);
+        uint16_t cnt;
+        memcpy(&cnt, L, 2);
+        const bool u16 = t->h.flags & 1;
+        for (int i = 0; i < cnt; ++i)
+        {
+            uint32_t id;
+            if (u16)
+            {
+                uint16_t v;
+                memcpy(&v, L + 2 + 2 * i, 2);
+                id = v;
+            }
+            else
+                memcpy(&id, L + 2 + 4 * i, 4);
+            if (id < t->h.nPieces && View::compOfPiece(t, id, second) == want)
+                return true;
+        }
+        return false;
+    }
+
     // ---------------------------------------------------------------- the straight walk
     struct Step
     {
         int GX, GZ, k;
         float t;  // the segment parameter where the walk enters the cell
     };
+    // the wander step rule: entering level k of cell r (at gx, gz) from level pk of cell pr rises onto a model level
+    // by more than stepLimit
+    bool stepRefused(const CellRef& pr, int pgx, int pgz, int pk, CellRef& r, int gx, int gz, int k)
+    {
+        const uint8_t a = m->area(r, k);
+        if (a != A_GROUND_MODEL && a != A_STEEP_MODEL)
+            return false;
+        return m->height(gx, gz, r, k) - m->height(pgx, pgz, pr, pk) > stepLimit;
+    }
+    float failT = 1.0f;  // the segment parameter of the crossing that stopped the last walk
     bool walk(const Loc& a, float X1, float Z1, int gx1, int gz1, int k1, std::vector<Step>* visited = nullptr, int* kEnd = nullptr)
     {
         st.losCalls++;
         failT = 1.0f;
         int gx = a.GX, gz = a.GZ, k = a.k;
-        CellRef cur = m.cell(gx, gz);
+        CellRef cur = m->cell(gx, gz);
         if (visited)
             visited->push_back({ gx, gz, k, 0.0f });
         const double dx = X1 - a.X, dz = Z1 - a.Z;
@@ -246,40 +386,46 @@ public:
             int nk;
             double tEnter;
             CellRef nref;
+            const int pgx = gx, pgz = gz;
             if (tx < tz - eps)
             {
                 tEnter = tx;
-                nref = m.cell(gx + sx, gz);
-                nk = MapB::linkRef(cur, k, dirX, nref);
+                nref = m->cell(gx + sx, gz);
+                nk = View::linkRef(cur, k, dirX, nref);
                 gx += sx;
                 tx += tdx;
             }
             else if (tz < tx - eps)
             {
                 tEnter = tz;
-                nref = m.cell(gx, gz + sz);
-                nk = MapB::linkRef(cur, k, dirZ, nref);
+                nref = m->cell(gx, gz + sz);
+                nk = View::linkRef(cur, k, dirZ, nref);
                 gz += sz;
                 tz += tdz;
             }
             else
             {
                 tEnter = tx;
-                CellRef rx = m.cell(gx + sx, gz), rz = m.cell(gx, gz + sz);
-                nref = m.cell(gx + sx, gz + sz);
-                const int a1 = MapB::linkRef(cur, k, dirX, rx);
-                const int a2 = a1 >= 0 ? MapB::linkRef(rx, a1, dirZ, nref) : -1;
-                const int b1 = MapB::linkRef(cur, k, dirZ, rz);
-                const int b2 = b1 >= 0 ? MapB::linkRef(rz, b1, dirX, nref) : -1;
+                CellRef rx = m->cell(gx + sx, gz), rz = m->cell(gx, gz + sz);
+                nref = m->cell(gx + sx, gz + sz);
+                const int a1 = View::linkRef(cur, k, dirX, rx);
+                const int a2 = a1 >= 0 ? View::linkRef(rx, a1, dirZ, nref) : -1;
+                const int b1 = View::linkRef(cur, k, dirZ, rz);
+                const int b2 = b1 >= 0 ? View::linkRef(rz, b1, dirX, nref) : -1;
                 if (a2 < 0 || a2 != b2)
                 {
-                    failGX = gx; failGZ = gz; failK = k; failDir = dirX * 10 + dirZ; failWhy = a1 < 0 ? 11 : a2 < 0 ? 12 : b1 < 0 ? 13 : b2 < 0 ? 14 : 15;
                     failT = (float)tEnter;
                     return false;
                 }
-                if (!fltAll && (!flt.allowed(m.area(rx, a1)) || !flt.allowed(m.area(rz, b1))))
+                if (!fltAll && (!flt.allowed(m->area(rx, a1)) || !flt.allowed(m->area(rz, b1))))
                 {
-                    failWhy = 5;
+                    failT = (float)tEnter;
+                    return false;
+                }
+                if (stepLimit > 0 && (stepRefused(cur, gx, gz, k, rx, gx + sx, gz, a1) || stepRefused(cur, gx, gz, k, rz, gx, gz + sz, b1) ||
+                                      stepRefused(rx, gx + sx, gz, a1, nref, gx + sx, gz + sz, a2) ||
+                                      stepRefused(rz, gx, gz + sz, b1, nref, gx + sx, gz + sz, a2)))
+                {
                     failT = (float)tEnter;
                     return false;
                 }
@@ -291,15 +437,18 @@ public:
             }
             if (nk < 0)
             {
-                failGX = gx; failGZ = gz; failK = k; failDir = -1; failWhy = 2;
+                failT = (float)tEnter;
+                return false;
+            }
+            if (stepLimit > 0 && (gx == pgx || gz == pgz) && stepRefused(cur, pgx, pgz, k, nref, gx, gz, nk))
+            {
                 failT = (float)tEnter;
                 return false;
             }
             k = nk;
             cur = nref;
-            if (!fltAll && !flt.allowed(m.area(cur, k)))
+            if (!fltAll && !flt.allowed(m->area(cur, k)))
             {
-                failWhy = 5;
                 failT = (float)tEnter;
                 return false;
             }
@@ -307,32 +456,33 @@ public:
                 visited->push_back({ gx, gz, k, (float)tEnter });
         }
         if (gx != gx1 || gz != gz1)
-        {
-            failGX = gx; failGZ = gz; failK = k; failWhy = 3;
             return false;
-        }
         if (kEnd)
             *kEnd = k;
         if (!(k1 < 0 || k == k1))
-        {
-            failGX = gx; failGZ = gz; failK = k; failWhy = 4;
             return false;
-        }
         return true;
     }
 
-    // ---------------------------------------------------------------- the wander point
-    // the owner's rule: from p in the direction (wx, wy) (world, unit) for dist yd, walk the grid under the filter until
-    // blocked (a missing link, a corner the strict rule refuses, or a level the filter excludes), then stop 0.5 yd before
-    // the block. The walk is the straight walk above, so every cell it passes is linked and allowed by the filter.
-    // Returns false when p has no level; out gets the point, *cells the cells passed.
-    bool wanderPoint(const V3& p, float wx, float wy, float dist, V3& out, int* cells = nullptr, bool* blocked = nullptr)
+    // ---------------------------------------------------------------- the ray
+    // From p in the direction (wx, wy) (world, unit) for dist yd, walks the grid under the filter until blocked (a
+    // missing link, a corner the strict rule refuses, a level the filter excludes or, with the wander step rule, a step
+    // onto a model), then stops 0.5 yd before the block. Every cell the walk passes is linked and allowed. Returns
+    // false when p has no level (locate's filter: startFilter); out gets the point at the level's feet height,
+    // *blocked whether the walk stopped early, line (when given) a point every pointStep yd from the start to out.
+    // zSearch: how far up and down the start's level is looked for.
+    bool ray(const V3& p, const Filter& startFilter, float wx, float wy, float dist, V3& out, bool* blocked = nullptr, std::vector<V3>* line = nullptr,
+             float zSearch = 10.0f)
     {
         fltAll = flt.all();
-        m.beginQuery();
-        const Loc a = locate(p);
-        if (!a.ok())
+        st = SearchStats();
+        m->beginQuery();
+        const Loc a = locate(p, startFilter, zSearch);
+        if (!a.ok() || dist <= 0)
+        {
+            m->endQuery();
             return false;
+        }
         const float X1 = a.X + wy * dist / (float)CELL, Z1 = a.Z + wx * dist / (float)CELL;
         std::vector<Step> v;
         const bool full = walk(a, X1, Z1, (int)floorf(X1), (int)floorf(Z1), -1, &v);
@@ -344,27 +494,33 @@ public:
         while (i + 1 < v.size() && v[i + 1].t <= t)
             ++i;
         const float X = a.X + (X1 - a.X) * t, Z = a.Z + (Z1 - a.Z) * t;
-        CellRef c = m.cell(v[i].GX, v[i].GZ);
-        out = V3{ (float)((Z - GOFF) * CELL), (float)((X - GOFF) * CELL), m.height(v[i].GX, v[i].GZ, c, v[i].k) };
-        if (cells)
-            *cells = (int)(i + 1);
+        CellRef c = m->cell(v[i].GX, v[i].GZ);
+        out = V3{ (float)((Z - GOFF) * CELL), (float)((X - GOFF) * CELL), m->height(v[i].GX, v[i].GZ, c, v[i].k) };
         if (blocked)
             *blocked = !full;
-        if (!fltAll)
-            for (size_t j = 0; j <= i; ++j)
+        if (line)
+        {
+            line->clear();
+            const float len = dist * t;
+            const int n = std::max(1, (int)ceil(len / pointStep));
+            size_t si = 0;
+            for (int q = 0; q <= n; ++q)
             {
-                CellRef cj = m.cell(v[j].GX, v[j].GZ);
-                if (!flt.allowed(m.area(cj, v[j].k)))
-                    ++wanderFilterViolations;
+                const float f = t * q / n;
+                while (si + 1 < v.size() && v[si + 1].t <= f)
+                    ++si;
+                const float px = a.X + (X1 - a.X) * f, pz = a.Z + (Z1 - a.Z) * f;
+                line->push_back({ (float)((pz - GOFF) * CELL), (float)((px - GOFF) * CELL), m->height(v[si].GX, v[si].GZ, v[si].k) });
             }
+        }
+        m->endQuery();
         return true;
     }
-    long wanderFilterViolations = 0;
 
     // ---------------------------------------------------------------- piece graph
     struct PNode
     {
-        int64_t key;         // the node (a piece or a superpiece)
+        int64_t key;         // the piece
         float X, Z;          // entry point
         float g, f;
         int parent;
@@ -378,7 +534,6 @@ public:
     std::vector<PNode> pn;
     StampMap pmap;
     std::vector<std::pair<float, int>> heap;
-
 
     // the point on segment a-b (axis-parallel) on the shortest way from p to goal
     static void portalPoint(const float* a, const float* b, float px, float pz, float gx, float gz, float& ox, float& oz)
@@ -425,11 +580,11 @@ public:
     {
         pn.clear();
         heap.clear();
-        pmap.reset((size_t)std::max(pieceLimit, limitNow) * 4);
-        const CellRef cs = m.cell(s.GX, s.GZ), ce = m.cell(e.GX, e.GZ);
-        const int64_t ekey = MapB::pieceKeyOf(ce, e.k);
+        pmap.reset((size_t)std::max(lim.pieces, limitNow) * 4);
+        const CellRef cs = m->cell(s.GX, s.GZ), ce = m->cell(e.GX, e.GZ);
+        const int64_t ekey = View::pieceKeyOf(ce, e.k);
         PNode n0{};
-        n0.key = MapB::pieceKeyOf(cs, s.k);
+        n0.key = View::pieceKeyOf(cs, s.k);
         n0.X = s.X;
         n0.Z = s.Z;
         n0.f = hypotf(e.X - s.X, e.Z - s.Z);
@@ -441,6 +596,7 @@ public:
         int bestH = 0;
         float bestHv = n0.f;
         found = false;
+        const MapData& md = m->map;
         while (!heap.empty())
         {
             const int ci = heapPop();
@@ -454,10 +610,10 @@ public:
                 return ci;
             }
             const PNode cur = pn[ci];
-            m.nodeLinks(cur.key, [&](const NodeLink& l) {
-                if (!fltAll && !flt.maskAny(m.pieceGroup(l.key)))
+            md.nodeLinks(cur.key, [&](const NodeLink& l) {
+                if (!fltAll && !flt.maskAny(md.pieceGroup(l.key)))
                     return;
-                if (useAllowed && allowed.find(m.coarseOf(l.key)) < 0)
+                if (useAllowed && allowed.find(md.coarseOf(l.key)) < 0)
                     return;
                 if (l.kind == 1 && !useOffMesh)
                     return;
@@ -577,7 +733,6 @@ public:
     }
 
     // ---------------------------------------------------------------- the coarse level
-    bool useCoarse = true, useAllowed = false;
     StampMap allowed, cmapC;
     struct CoNode
     {
@@ -588,20 +743,15 @@ public:
     };
     std::vector<CoNode> co;
     std::vector<std::pair<float, int>> cheap;
-    int coarseLimit = 16384;
-    bool useOffMesh = true;     // false: the off-mesh links (offmesh.txt, spawn exits) are not taken (the generator's report)
-    float coarseWeight = 1.0f;  // round 3: heuristic weight of the coarse search
-    bool coarseRing = true;     // round 3: the corridor holds the coarse path's neighbours too
-    bool coarsePortals = true;  // round 3: coarse nodes entered on their crossing runs (else at their centres)
-    int corridorLimit = 65536;
 
-    // A* over the coarse nodes from the start's to the end's (positions: the start, the nodes' centres, the end);
-    // fills allowed with the nodes of the path and their neighbours; false when the end's node is not reached
+    // A* over the coarse nodes from the start's to the end's, each node entered on the longest crossing run to it at
+    // the point on the shortest way to the end; fills allowed with the nodes of the path and their neighbours (at most
+    // 1,500); false when the end's node is not reached
     bool coarseSearch(const Loc& s, const Loc& e, int64_t cs, int64_t ce)
     {
         co.clear();
         cheap.clear();
-        cmapC.reset((size_t)coarseLimit * 4);
+        cmapC.reset((size_t)lim.coarse * 4);
         co.push_back({ cs, s.X, s.Z, 0, -1, false });
         cmapC.put(cs, 0);
         auto push = [&](float f, int i) {
@@ -610,6 +760,7 @@ public:
         };
         push(hypotf(e.X - s.X, e.Z - s.Z), 0);
         int goal = -1;
+        const MapData& md = m->map;
         while (!cheap.empty())
         {
             std::pop_heap(cheap.begin(), cheap.end(), heapLess);
@@ -625,16 +776,15 @@ public:
                 break;
             }
             const CoNode cur = co[ci];
-            m.coarseLinks(cur.key, [&](int64_t nk, const NodeLink& l) {
-                const CoarseRec* r = m.coarseRec(nk);
+            md.coarseLinks(cur.key, [&](int64_t nk, const NodeLink& l) {
+                const CoarseRec* r = md.coarseRec(nk);
                 if (!r || (!fltAll && !flt.maskAny(r->group)))
                     return;
                 float nx, nz;
                 if (l.kind == 1 && !useOffMesh)
                     return;
-                if (l.kind == 0 && coarsePortals)
+                if (l.kind == 0)
                 {
-                    // entered on the crossing's run, at the point on the shortest way to the end (placement 2)
                     float pa[2], pb[2];
                     if (l.orient == 0)
                     {
@@ -668,13 +818,16 @@ public:
                 }
                 else
                 {
-                    if ((int)co.size() >= coarseLimit)
+                    if ((int)co.size() >= lim.coarse)
+                    {
+                        st.coarseLimit = true;
                         return;
+                    }
                     ni = (int)co.size();
                     co.push_back({ nk, nx, nz, g, ci, false });
                     cmapC.put(nk, ni);
                 }
-                push(g + coarseWeight * hypotf(e.X - nx, e.Z - nz), ni);
+                push(g + COARSE_WEIGHT * hypotf(e.X - nx, e.Z - nz), ni);
             });
         }
         if (goal < 0)
@@ -686,8 +839,7 @@ public:
         {
             if (allowed.find(co[i].key) < 0)
                 allowed.put(co[i].key, na++);
-            if (coarseRing)
-            m.coarseLinks(co[i].key, [&](int64_t nk, const NodeLink&) {
+            md.coarseLinks(co[i].key, [&](int64_t nk, const NodeLink&) {
                 if (allowed.find(nk) < 0 && na < 1500)
                     allowed.put(nk, na++);
             });
@@ -695,19 +847,19 @@ public:
         return true;
     }
 
-    // the level of node key (a piece or a superpiece) in cell (gx, gz), or -1
+    // the level of piece key in cell (gx, gz), or -1
     int levelOfPiece(int gx, int gz, int64_t key)
     {
-        const CellRef c = m.cell(gx, gz);
+        const CellRef c = m->cell(gx, gz);
         if (!c.be)
             return -1;
         for (int k = 0; k < c.n; ++k)
-            if (MapB::pieceKeyOf(c, k) == key)
+            if (View::pieceKeyOf(c, k) == key)
                 return k;
         return -1;
     }
 
-    // ---------------------------------------------------------------- cell A* (corridor-bounded or free)
+    // ---------------------------------------------------------------- cell A* (corridor-bounded, box-bounded or free)
     struct CNode
     {
         int GX, GZ, k;
@@ -721,18 +873,17 @@ public:
 
     static int64_t ckey(int GX, int GZ, int k) { return ((int64_t)GX << 30) | ((int64_t)GZ << 8) | k; }
 
-    // a box the cell search stays in (a local repair), or none
+    // a box the cell search stays in (a local repair, a wander path), or none
     bool boxOn = false;
     int bx0 = 0, bz0 = 0, bx1 = 0, bz1 = 0;
-    long localRepairs = 0, localRepairFails = 0;
     bool inCorridor(int GX, int GZ, int k)
     {
         if (boxOn && (GX < bx0 || GX > bx1 || GZ < bz0 || GZ > bz1))
             return false;
         if (corrKeys.empty())
             return true;
-        const CellRef c = m.cell(GX, GZ);
-        return std::binary_search(corrKeys.begin(), corrKeys.end(), MapB::pieceKeyOf(c, k));
+        const CellRef c = m->cell(GX, GZ);
+        return std::binary_search(corrKeys.begin(), corrKeys.end(), View::pieceKeyOf(c, k));
     }
 
     bool cellSearch(const Loc& a, const Loc& b, std::vector<Step>& out)
@@ -765,7 +916,7 @@ public:
             }
             int orth[4];
             for (int dir = 0; dir < 4; ++dir)
-                orth[dir] = m.link(cur.GX, cur.GZ, cur.k, dir);
+                orth[dir] = m->link(cur.GX, cur.GZ, cur.k, dir);
             for (int d8 = 0; d8 < 8; ++d8)
             {
                 int nx, nz, nk;
@@ -778,6 +929,12 @@ public:
                     nx = cur.GX + dX(d8);
                     nz = cur.GZ + dZ(d8);
                     cost = 1.0f;
+                    if (stepLimit > 0)
+                    {
+                        CellRef pr = m->cell(cur.GX, cur.GZ), r = m->cell(nx, nz);
+                        if (stepRefused(pr, cur.GX, cur.GZ, cur.k, r, nx, nz, nk))
+                            continue;
+                    }
                 }
                 else
                 {
@@ -785,19 +942,29 @@ public:
                     const int ddx = dxs[d8 - 4], ddz = dzs[d8 - 4];
                     if (orth[ddx] < 0 || orth[ddz] < 0)
                         continue;
-                    const int a2 = m.link(cur.GX + dX(ddx), cur.GZ, orth[ddx], ddz);
-                    const int b2 = m.link(cur.GX, cur.GZ + dZ(ddz), orth[ddz], ddx);
+                    const int a2 = m->link(cur.GX + dX(ddx), cur.GZ, orth[ddx], ddz);
+                    const int b2 = m->link(cur.GX, cur.GZ + dZ(ddz), orth[ddz], ddx);
                     if (a2 < 0 || a2 != b2)
                         continue;
-                    if (!flt.allowed(m.cellArea(cur.GX + dX(ddx), cur.GZ, orth[ddx])) ||
-                        !flt.allowed(m.cellArea(cur.GX, cur.GZ + dZ(ddz), orth[ddz])))
+                    if (!flt.allowed(m->cellArea(cur.GX + dX(ddx), cur.GZ, orth[ddx])) ||
+                        !flt.allowed(m->cellArea(cur.GX, cur.GZ + dZ(ddz), orth[ddz])))
                         continue;
                     nx = cur.GX + dX(ddx);
                     nz = cur.GZ + dZ(ddz);
                     nk = a2;
                     cost = 1.41421356f;
+                    if (stepLimit > 0)
+                    {
+                        CellRef pr = m->cell(cur.GX, cur.GZ), rx = m->cell(cur.GX + dX(ddx), cur.GZ), rz = m->cell(cur.GX, cur.GZ + dZ(ddz)),
+                                r = m->cell(nx, nz);
+                        if (stepRefused(pr, cur.GX, cur.GZ, cur.k, rx, cur.GX + dX(ddx), cur.GZ, orth[ddx]) ||
+                            stepRefused(pr, cur.GX, cur.GZ, cur.k, rz, cur.GX, cur.GZ + dZ(ddz), orth[ddz]) ||
+                            stepRefused(rx, cur.GX + dX(ddx), cur.GZ, orth[ddx], r, nx, nz, nk) ||
+                            stepRefused(rz, cur.GX, cur.GZ + dZ(ddz), orth[ddz], r, nx, nz, nk))
+                            continue;
+                    }
                 }
-                if (!flt.allowed(m.cellArea(nx, nz, nk)))
+                if (!flt.allowed(m->cellArea(nx, nz, nk)))
                     continue;
                 if (!inCorridor(nx, nz, nk))
                     continue;
@@ -911,9 +1078,7 @@ public:
         struct Portal
         {
             float lx, lz, rx, rz;
-            int lk, rk;              // levels of the piece entered, at the two ends
-            int lgx, lgz, rgx, rgz;  // its cells
-            int slk, srk;            // levels of the piece left
+            int lgx, lgz, rgx, rgz;  // the cells of the piece entered at the two ends
             int slgx, slgz, srgx, srgz;
             int64_t q, sq;           // the nodes entered and left (levels found when the corner is used)
         };
@@ -945,7 +1110,6 @@ public:
             p.srgx = p.rgx + bx; p.srgz = p.rgz + bz;
             p.q = N.key;
             p.sq = pn[path[i - 1]].key;
-            p.lk = p.rk = p.slk = p.srk = -2;
             P.push_back(p);
         }
         Portal last;
@@ -953,7 +1117,6 @@ public:
         last.lz = last.rz = b.Z;
         last.lgx = last.rgx = last.slgx = last.srgx = b.GX;
         last.lgz = last.rgz = last.slgz = last.srgz = b.GZ;
-        last.lk = last.rk = last.slk = last.srk = b.k;
         last.q = last.sq = -1;
         P.push_back(last);
         auto cross = [](float ax, float az, float bx, float bz, float cx, float cz) {
@@ -1018,7 +1181,11 @@ public:
                 }
             }
         }
-        corners.push_back(b);
+        // a funnel that turned at the end itself already holds it as its last corner
+        if (corners.size() > 1 && corners.back().X == b.X && corners.back().Z == b.Z)
+            corners.back() = b;
+        else
+            corners.push_back(b);
         for (const Loc& c : corners)
             if (c.k < 0 || (c.dGX != 0 && c.dk < 0))
                 return false;
@@ -1026,90 +1193,91 @@ public:
     }
 
     // ---------------------------------------------------------------- points
+    float emitted = 0;   // length of the points emitted so far, along the ground, yd
+    float cornerLength = 0;  // the whole path's length along the ground before any cut, yd
+    float stepNow = 4;   // the step of this query (pointStep, longer when maxPoints asks)
+    bool cut = false;    // maxLength or maxPoints ended the points
+    void push(float X, float Z, float h)
+    {
+        const V3 p{ (float)((Z - GOFF) * CELL), (float)((X - GOFF) * CELL), h };
+        if (!points.empty())
+            emitted += hypotf(p.x - points.back().x, p.y - points.back().y);
+        points.push_back(p);
+    }
+    // the points of a walked segment a-b: every stepNow yd (only b with cornersOnly), heights from the walked cells
     void addPoints(const std::vector<Step>& cells, const Loc& a, const Loc& b, bool first)
     {
         const float segLen = hypotf(b.X - a.X, b.Z - a.Z) * (float)CELL;
-        const int n = std::max(1, (int)ceil(segLen / pointStep));
+        const int n = cornersOnly ? 1 : std::max(1, (int)ceil(segLen / stepNow));
+        // with a length limit, the fraction of the segment where the path ends
+        float fEnd = 1.0f;
+        if (maxLength > 0 && segLen > 0 && emitted + segLen > maxLength)
+            fEnd = std::max(0.0f, (maxLength - emitted) / segLen);
         size_t si = 0;
         for (int i = first ? 0 : 1; i <= n; ++i)
         {
-            const float f = (float)i / n;
+            float f = (float)i / n;
+            const bool last = f >= fEnd;
+            if (last)
+                f = fEnd;
             while (si + 1 < cells.size() && cells[si + 1].t <= f)
                 ++si;
             const Step& s = cells[si];
-            const float X = a.X + (b.X - a.X) * f, Z = a.Z + (b.Z - a.Z) * f;
-            const float h = m.height(s.GX, s.GZ, s.k);
-            points.push_back({ (float)((Z - GOFF) * CELL), (float)((X - GOFF) * CELL), h });
+            if (maxPoints > 0 && (int)points.size() >= maxPoints)
+            {
+                cut = true;
+                st.pointsCut = true;
+                return;
+            }
+            push(a.X + (b.X - a.X) * f, a.Z + (b.Z - a.Z) * f, m->height(s.GX, s.GZ, s.k));
+            if (last && fEnd < 1.0f)
+            {
+                cut = true;
+                return;
+            }
         }
-    }
-
-    // round 3: the points of a funnel segment without the walk. A funnel segment lies inside the corridor's pieces
-    // (convex, fully linked, entered through portals narrowed by half a cell), so the walk can only confirm it; each
-    // point takes the level of the corridor piece that holds its cell. False when a point's cell holds no corridor
-    // level (a point on a cell edge next to another piece): the caller walks that segment.
-    bool fastEmit = false;
-    bool boxFilter = false;   // a restricted filter searches cells in a box (round 3's fallback candidate)
-    float boxMargin = 16.0f;  // yd round the start and the end
-    int boxCells = 40000;
-    long fastFallbacks = 0;
-    bool addPointsFast(const Loc& a, const Loc& b, bool first)
-    {
-        const float segLen = hypotf(b.X - a.X, b.Z - a.Z) * (float)CELL;
-        const int n = std::max(1, (int)ceil(segLen / pointStep));
-        const size_t p0 = points.size();
-        for (int i = first ? 0 : 1; i <= n; ++i)
-        {
-            const float f = (float)i / n;
-            const float X = a.X + (b.X - a.X) * f, Z = a.Z + (b.Z - a.Z) * f;
-            int gx = (int)floorf(X), gz = (int)floorf(Z), k = -1;
-            if (i == 0)
-            {
-                gx = a.GX; gz = a.GZ; k = a.k;
-            }
-            else if (i == n)
-            {
-                gx = b.GX; gz = b.GZ; k = b.k;
-            }
-            else
-            {
-                const CellRef c = m.cell(gx, gz);
-                for (int j = 0; j < c.n && k < 0; ++j)
-                    if (std::binary_search(corrKeys.begin(), corrKeys.end(), MapB::pieceKeyOf(c, j)))
-                        k = j;
-            }
-            if (k < 0)
-            {
-                points.resize(p0);
-                ++fastFallbacks;
-                return false;
-            }
-            points.push_back({ (float)((Z - GOFF) * CELL), (float)((X - GOFF) * CELL), m.height(gx, gz, k) });
-        }
-        return true;
     }
 
     bool emitCorners(const std::vector<Loc>& corners)
     {
-        std::vector<Step> cells;
+        // longer steps when the points would not fit (as PathFinder's dense path does)
+        stepNow = pointStep;
+        float total = 0;
+        int need = 1;
         for (size_t i = 1; i < corners.size(); ++i)
+        {
+            const float l = hypotf(corners[i].X - corners[i - 1].X, corners[i].Z - corners[i - 1].Z) * (float)CELL;
+            total += l;
+            need += corners[i].jump ? 1 : std::max(1, (int)ceil(l / pointStep));
+        }
+        cornerLength = total;
+        if (maxPoints > 0 && !cornersOnly && need > maxPoints)
+            stepNow = std::max(pointStep, total / (float)std::max(1, maxPoints - (int)corners.size() - 1));
+        std::vector<Step> cells;
+        for (size_t i = 1; i < corners.size() && !cut; ++i)
         {
             cells.clear();
             const Loc from = corners[i - 1].depart();
-            if (fastEmit && !corners[i].jump && addPointsFast(from, corners[i], i == 1))
-                continue;
             if (corners[i].jump)
             {
                 // an off-mesh link: its two ends, no walk
                 if (i == 1)
-                    points.push_back({ (float)((from.Z - GOFF) * CELL), (float)((from.X - GOFF) * CELL), m.height(from.GX, from.GZ, from.k) });
-                points.push_back({ (float)((corners[i].Z - GOFF) * CELL), (float)((corners[i].X - GOFF) * CELL),
-                                   m.height(corners[i].GX, corners[i].GZ, corners[i].k) });
+                    push(from.X, from.Z, m->height(from.GX, from.GZ, from.k));
+                if (maxPoints > 0 && (int)points.size() >= maxPoints)
+                {
+                    cut = true;
+                    st.pointsCut = true;
+                    break;
+                }
+                push(corners[i].X, corners[i].Z, m->height(corners[i].GX, corners[i].GZ, corners[i].k));
+                if (maxLength > 0 && emitted >= maxLength)
+                    cut = true;
                 continue;
             }
             if (!walk(from, corners[i].X, corners[i].Z, corners[i].GX, corners[i].GZ, corners[i].k, &cells))
             {
-                // only a restricted filter can stop a funnel segment (a piece holding excluded levels): repair the
-                // segment alone with a cell search in a box around it (8 yd margin), pulled straight
+                // only a restricted filter can stop a funnel segment (a piece holding levels it excludes): repair the
+                // segment alone with a cell search in a box around it, pulled straight
                 if (fltAll || !localRepair(from, corners[i], i == 1))
                     return false;
                 continue;
@@ -1131,10 +1299,10 @@ public:
         std::vector<int64_t> savedCorr;
         savedCorr.swap(corrKeys);
         std::vector<Step> cells;
-        const int lim = cellLimit;
+        const int lim0 = cellLimit;
         cellLimit = 20000;
         const bool reached = cellSearch(a, b, cells);
-        cellLimit = lim;
+        cellLimit = lim0;
         boxOn = false;
         savedCorr.swap(corrKeys);
         if (!reached)
@@ -1145,7 +1313,7 @@ public:
         std::vector<Loc> cs;
         pull(a, cells, b, true, cs);
         std::vector<Step> w;
-        for (size_t i = 1; i < cs.size(); ++i)
+        for (size_t i = 1; i < cs.size() && !cut; ++i)
         {
             w.clear();
             if (!walk(cs[i - 1], cs[i].X, cs[i].Z, cs[i].GX, cs[i].GZ, cs[i].k, &w))
@@ -1155,99 +1323,126 @@ public:
         return true;
     }
 
-    bool find(const V3& from, const V3& to)
+    // ---------------------------------------------------------------- the query
+    // Locates the start and the end; false when either has no level (Detour's start or end polygon missing). The
+    // query's options (filter, limits, points) must be set before.
+    bool prepare(const V3& from, const V3& to)
     {
         st = SearchStats();
-        limitNow = pieceLimit;
+        limitNow = lim.pieces;
         fltAll = flt.all();
         points.clear();
         kind = PK_NOPATH;
         length = 0;
-        m.beginQuery();
-        double t0 = nowNs();
-        Loc s = locate(from);
-        Loc e = locate(to);
-        double t1 = nowNs();
-        tLocate += t1 - t0;
-        if (!s.ok() || !e.ok())
-            return false;
+        emitted = 0;
+        cut = false;
+        startDist = endDist = 0;
+        to_ = to;
+        m->beginQuery();
+        s_ = locate(from, flt, 10.0f, NO_COMP, &startDist);
+        if (liveEnd)
+        {
+            Filter ef;
+            ef.include = flt.include | endInclude;
+            ef.exclude = 0;
+            e_ = locate(to, ef, 10.0f, NO_COMP, &endDist);
+        }
+        else
+            e_ = locate(to, flt, 10.0f, NO_COMP, &endDist);
+        return s_.ok() && e_.ok();
+    }
+    const Loc& start() const { return s_; }
+    const Loc& end() const { return e_; }
+    // a located point in world coordinates at its level's feet height
+    V3 pointOf(const Loc& l) { return V3{ (float)((l.Z - GOFF) * CELL), (float)((l.X - GOFF) * CELL), m->height(l.GX, l.GZ, l.k) }; }
+
+    // The path between the located start and end: kind PK_NORMAL when it reaches the end, PK_INCOMPLETE when the end
+    // is out of reach (the path then ends at the nearest reachable spot, or where a limit stopped the search).
+    void run()
+    {
+        Loc s = s_, e = e_;
         kind = PK_NORMAL;
-        const CellRef csr = m.cell(s.GX, s.GZ);
+        bool nearSpot = false;
+        const CellRef csr = m->cell(s.GX, s.GZ);
         // with a filter that excludes steep levels, the components without them
-        // (the box search works on pieces that mix steep and other levels, so it has only the first components)
-        const bool noSteep = (flt.exclude & NAV_STEEP_SLOPES) != 0 && !boxFilter;
-        const uint32_t cs = noSteep ? m.comp2(csr, s.k) : m.comp(csr, s.k);
-        const CellRef cer = m.cell(e.GX, e.GZ);
+        const bool noSteep = (flt.exclude & NAV_STEEP_SLOPES) != 0;
+        const uint32_t cs = noSteep ? m->comp2(csr, s.k) : m->comp(csr, s.k);
+        CellRef cer = m->cell(e.GX, e.GZ);
+        uint32_t ce = noSteep ? m->comp2(cer, e.k) : m->comp(cer, e.k);
+        // an end the filter excludes (located with the include flags only) is out of reach
+        if (liveEnd && !fltAll && !flt.allowed(m->area(cer, e.k)))
+            ce = NO_COMP;
         // (without the off-mesh links the components, which count them, say nothing: the search's limits decide)
-        if (useOffMesh && !MapB::reaches(csr, cs, noSteep ? m.comp2(cer, e.k) : m.comp(cer, e.k), noSteep))
+        if (useOffMesh && !View::reaches(csr, cs, ce, noSteep))
         {
             st.unreachable = true;
             kind = PK_INCOMPLETE;
-            const Loc e2 = locate(to, 10.0f, cs);
+            Loc e2 = locate(to_, flt, 10.0f, cs);
+            if (!e2.ok())
+            {
+                st.nearSearch = true;
+                e2 = nearestReachable(to_, cs, noSteep);
+            }
             if (e2.ok())
+            {
                 e = e2;
+                nearSpot = true;
+            }
             else
                 limitNow = unreachableLimit;
         }
+        searchTo(s, e);
+        if (nearSpot)
+        {
+            // the way to the nearest reachable spot: complete and without a long detour, else the search toward the
+            // end itself with the small limit
+            const float straight = hypotf(e.X - s.X, e.Z - s.Z) * (float)CELL;
+            if (!reachedGoal || cornerLength > NEAR_FACTOR * straight + NEAR_EXTRA)
+            {
+                st.nearRejected = true;
+                points.clear();
+                emitted = 0;
+                cut = false;
+                kind = PK_INCOMPLETE;
+                limitNow = unreachableLimit;
+                searchTo(s, e_);
+            }
+        }
+        finish();
+    }
+
+    // the path from s to e (straight, or through the coarse corridor and the pieces); sets reachedGoal, and kind to
+    // PK_INCOMPLETE when it does not reach e
+    bool reachedGoal = false;
+    void searchTo(const Loc& s, const Loc& e)
+    {
+        reachedGoal = false;
         std::vector<Step> cells;
-        t0 = nowNs();
         if (walk(s, e.X, e.Z, e.GX, e.GZ, e.k, &cells))
         {
             st.straight = true;
+            stepNow = pointStep;
+            cornerLength = hypotf(e.X - s.X, e.Z - s.Z) * (float)CELL;
             addPoints(cells, s, e, true);
-            finish();
-            tStraight += nowNs() - t0;
-            return true;
+            reachedGoal = true;
+            return;
         }
-        tStraight += nowNs() - t0;
-        std::vector<Loc> corners;
-        if (boxFilter && !fltAll)
+        if (stepLimit > 0)
         {
-            // round 3, the fallback candidate: a restricted filter's path is a cell A* in a fixed box round the start
-            // and the end (boxMargin yd), bounded by boxCells cells, pulled straight
-            const int M = (int)(boxMargin / CELL);
-            boxOn = true;
-            bx0 = std::min(s.GX, e.GX) - M;
-            bx1 = std::max(s.GX, e.GX) + M;
-            bz0 = std::min(s.GZ, e.GZ) - M;
-            bz1 = std::max(s.GZ, e.GZ) + M;
-            corrKeys.clear();
-            const int lim = cellLimit;
-            cellLimit = boxCells;
-            t0 = nowNs();
-            const bool reached = cellSearch(s, e, cells);
-            cellLimit = lim;
-            boxOn = false;
-            if (!reached)
-                kind = PK_INCOMPLETE;
-            pull(s, cells, e, reached, corners);
-            emitCorners(corners);
-            tPiece += nowNs() - t0;
-            finish();
-            return true;
-        }
-        if (mode == 1)
-        {
-            corrKeys.clear();
-            const bool reached = cellSearch(s, e, cells);
-            if (!reached)
-                kind = PK_INCOMPLETE;
-            pull(s, cells, e, reached, corners);
-            emitCorners(corners);
-            finish();
-            return true;
+            // the wander step rule: a cell search in a box round the start and the end that keeps the rule
+            reachedGoal = wanderPath(s, e);
+            return;
         }
         bool found;
-        t0 = nowNs();
         int last;
         {
-            const CellRef cs0 = m.cell(s.GX, s.GZ), ce0 = m.cell(e.GX, e.GZ);
-            const int64_t ks = m.coarseOf(MapB::pieceKeyOf(cs0, s.k)), ke = m.coarseOf(MapB::pieceKeyOf(ce0, e.k));
-            useAllowed = useCoarse && ks != ke && !st.unreachable && coarseSearch(s, e, ks, ke);
-            // inside the coarse corridor the search is bounded by the corridor's pieces, not by pieceLimit
+            const CellRef cs0 = m->cell(s.GX, s.GZ), ce0 = m->cell(e.GX, e.GZ);
+            const int64_t ks = m->map.coarseOf(View::pieceKeyOf(cs0, s.k)), ke = m->map.coarseOf(View::pieceKeyOf(ce0, e.k));
+            useAllowed = ks != ke && !st.unreachable && coarseSearch(s, e, ks, ke);
+            // inside the coarse corridor the search is bounded by the corridor's pieces, not by the piece limit
             const int l0 = limitNow;
             if (useAllowed)
-                limitNow = corridorLimit;
+                limitNow = lim.corridor;
             last = pieceSearch(s, e, found);
             limitNow = l0;
             if (useAllowed && !found)
@@ -1261,20 +1456,19 @@ public:
             }
             useAllowed = false;
         }
-        if (!found && st.pieceLimit && !st.unreachable && retryLimit > 0 && !st.coarseFound)
+        if (!found && st.pieceLimit && !st.unreachable && lim.retry > 0 && !st.coarseFound)
         {
             // the end is in the start's component, so a path exists: search again, greedier and further (the bound
-            // of this second search is retryLimit nodes)
+            // of this second search is lim.retry nodes)
             const float w0 = hWeight;
             const int l0 = limitNow;
-            hWeight = retryWeight;
-            limitNow = retryLimit;
+            hWeight = RETRY_WEIGHT;
+            limitNow = lim.retry;
             st.retried = true;
             last = pieceSearch(s, e, found);
             hWeight = w0;
             limitNow = l0;
         }
-        tPiece += nowNs() - t0;
         std::vector<int> path;
         for (int i = last; i >= 0; i = pn[i].parent)
             path.push_back(i);
@@ -1300,10 +1494,9 @@ public:
             goal.Z = gz + 0.5f;
             goal.k = levelOfPiece(goal.GX, goal.GZ, N.key);
         }
-        t0 = nowNs();
+        std::vector<Loc> corners;
         bool fok = true;
         {
-            corners.clear();
             std::vector<int> seg;
             std::vector<Loc> part;
             Loc segStart = s;
@@ -1334,46 +1527,73 @@ public:
                 corners.insert(corners.end(), corners.empty() ? part.begin() : part.begin() + 1, part.end());
             }
         }
-        t1 = nowNs();
-        tFunnel += t1 - t0;
         if (fok)
         {
             st.corners = (int)corners.size();
-            lastCorners = corners;
-            if (fastEmit)
+            if (emitCorners(corners))
             {
-                corrKeys.clear();
-                for (int i : path)
-                    corrKeys.push_back(pn[i].key);
-                std::sort(corrKeys.begin(), corrKeys.end());
-            }
-            const bool eok = emitCorners(corners);
-            tEmit += nowNs() - t1;
-            if (eok)
-            {
-                finish();
-                return true;
+                reachedGoal = found;
+                return;
             }
         }
         // by construction not reached: count it, then the cell A* in the corridor
         ++constructionErrors;
         st.repairs++;
         points.clear();
+        emitted = 0;
+        cut = false;
         corrKeys.clear();
         for (int i : path)
             corrKeys.push_back(pn[i].key);
         std::sort(corrKeys.begin(), corrKeys.end());
         const bool reached = cellSearch(s, goal, cells);
+        corrKeys.clear();
         if (!reached)
             kind = PK_INCOMPLETE;
         pull(s, cells, goal, reached, corners);
         emitCorners(corners);
-        finish();
-        return true;
+        reachedGoal = found && reached;
+    }
+
+    // a path under the wander step rule that the straight walk did not give: a cell search in a box of 8 yd round the
+    // start and the end, pulled straight; incomplete toward the end when the box holds no way
+    bool wanderPath(const Loc& s, const Loc& e)
+    {
+        const int M = (int)(8.0 / CELL);
+        boxOn = true;
+        bx0 = std::min(s.GX, e.GX) - M;
+        bx1 = std::max(s.GX, e.GX) + M;
+        bz0 = std::min(s.GZ, e.GZ) - M;
+        bz1 = std::max(s.GZ, e.GZ) + M;
+        corrKeys.clear();
+        std::vector<Step> cells;
+        const int lim0 = cellLimit;
+        cellLimit = 20000;
+        const bool reached = cellSearch(s, e, cells);
+        cellLimit = lim0;
+        boxOn = false;
+        if (!reached)
+            kind = PK_INCOMPLETE;
+        std::vector<Loc> corners;
+        pull(s, cells, e, reached, corners);
+        emitCorners(corners);
+        return reached;
+    }
+
+    // prepare and run; false when the start or the end has no level (kind PK_NOPATH)
+    bool find(const V3& from, const V3& to)
+    {
+        const bool ok = prepare(from, to);
+        if (ok)
+            run();
+        m->endQuery();
+        return ok;
     }
 
     void finish()
     {
+        if (cut)
+            st.truncated = true;
         length = 0;
         for (size_t i = 1; i < points.size(); ++i)
         {
@@ -1381,5 +1601,15 @@ public:
             length += sqrtf((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
         }
     }
+
+private:
+    static constexpr float COARSE_WEIGHT = 1.0f;  // the coarse search's heuristic weight (owner, 2026-12-02)
+    static constexpr float RETRY_WEIGHT = 2.0f;
+    float hWeight = 1.0f;   // the piece search's heuristic weight (the second search raises it)
+    int limitNow = 4096;
+    bool fltAll = true;
+    bool useAllowed = false;
+    Loc s_, e_;
+    V3 to_{};
 };
 }

@@ -36,14 +36,14 @@ void NavGridOffMeshReport(const NavGridEncodeParams& P)
     }
     if (lines.empty())
         return;
-    MapB mb;
-    mb.setLinkMax(16);
-    mb.map = P.map;
-    mb.terr.dir = P.mapsDir;
-    mb.terr.map = P.map;
-    mb.poolMax = 16384;
-    if (mb.loadIndex(P.outDir, P.name, true) < 0)
+    MapData md;
+    FileTerrain terr;
+    terr.load(P.mapsDir, P.map);
+    md.terr = &terr;
+    if (md.loadIndex(P.outDir, P.name, true, false, nullptr) < 0)
         return;
+    LocalCache cache(16384);
+    View mb(md, cache);
     FILE* out = fopen((P.reportDir + "/" + P.name + "-offmesh.tsv").c_str(), "w");
     if (!out)
         return;
@@ -54,12 +54,14 @@ void NavGridOffMeshReport(const NavGridEncodeParams& P)
     {
         const V3 a{ l.a[0], l.a[1], l.a[2] }, b{ l.b[0], l.b[1], l.b[2] };
         const float straight = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
-        Searcher s(mb);
+        Searcher s;
+        s.bind(mb);
         s.useOffMesh = false;
         s.find(a, b);
         const int k0 = s.kind;
         const float l0 = s.length;
-        Searcher w(mb);
+        Searcher w;
+        w.bind(mb);
         w.find(a, b);
         const bool ok = k0 == PK_NORMAL;
         linked += ok;

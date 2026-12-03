@@ -4,6 +4,8 @@
 // general (everything stored, bit-packed). Links are stored for the west and south only (east and north are the
 // neighbours' links back); a uniform or sheet block stores its side cells' links only for a side that is not simple
 // (all 16 linked to the neighbour cell's level 0).
+// The block table is sparse: a bitmap of the blocks that are not empty, the number of set bits before each 64-bit word,
+// and an entry for each block that is not empty, in block order.
 // The search graph is per tile: pieces are rectangles of one fully linked sheet of levels (convex by construction) of
 // up to 256 cells a side (NavGridPieces.h); every piece has its links stored, per portal (a run of linked cell pairs
 // along a shared side, inside the tile or across its edge) and per off-mesh link (offmesh.txt or a spawn exit). A
@@ -11,6 +13,7 @@
 // levels carries its index in that list. Above the pieces, a coarse level per 64 x 64-cell cluster, and two component
 // numbers per piece (with and without steep levels). One map index per map (magic "NGM1") lists the tiles.
 #pragma once
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -27,8 +30,15 @@ static const int NBLOCKS = BLOCKS * BLOCKS;
 static const double CELL = 533.33333333 / TILE_CELLS;
 static const float HQ = 32.0f;
 static const int PIECE_CAP = 256;
-// the format's version: a reader refuses tiles and indexes of another version
-static const uint32_t VERSION = 1;
+// the format's version: a reader refuses tiles and indexes of another version (2: the sparse block table)
+static const uint32_t VERSION = 2;
+// the sparse block table: a bitmap of the blocks that are not empty, then the set bits before each of its words
+static const int BITMAP_WORDS = (NBLOCKS + 63) / 64;  // 245
+inline size_t blockTableBytes(uint32_t nBlocks)
+{
+    const size_t rank = (BITMAP_WORDS * 4 + 7) & ~(size_t)7;
+    return BITMAP_WORDS * 8 + rank + (size_t)nBlocks * 8;
+}
 
 enum BlockType : uint32_t { BT_EMPTY = 0, BT_UNIFORM = 1, BT_GENERAL = 2, BT_SHEET = 3 };
 
@@ -158,6 +168,8 @@ struct TileHeader
     uint32_t exits2Off;            // the same pairs in the second component numbers (nExits pairs)
     uint32_t nComps2, comps2Off;   // the component numbers without steep levels, u32
     uint32_t pieceComp2Off;        // u16 per piece: its index in that table
+    uint32_t nBlocks;              // entries in the block table (the blocks that are not empty)
+    uint32_t pad;
 };
 
 // the map index (NAME.ngm): the header, then one entry per tile file NAME_AA_BB.ngt (AA = tix + 32, BB = tiz + 32)
@@ -348,7 +360,8 @@ struct DecBlock
     std::vector<float> t;
     std::vector<uint8_t> area, west, south, derived;
     std::vector<uint16_t> pidx;  // index in the block's piece list (multi-level cells)
-    bool heightsDone = false;
+    // set once the heights are decoded; a block a shared cache holds is read by several threads
+    std::atomic<bool> heightsDone{ false };
     const uint8_t* hsrc = nullptr;
     float hbase = 0;
 };
@@ -485,7 +498,7 @@ inline void codeHeights(DecBlock& d, const float* truth, std::vector<uint8_t>* o
             out->push_back((uint8_t)(nib[i] | (i + 1 < nib.size() ? nib[i + 1] << 4 : 0)));
         out->insert(out->end(), esc.begin(), esc.end());
     }
-    d.heightsDone = true;
+    d.heightsDone.store(true, std::memory_order_release);
 }
 
 inline void decodeHeights(DecBlock& d) { codeHeights<false>(d, nullptr, nullptr); }
