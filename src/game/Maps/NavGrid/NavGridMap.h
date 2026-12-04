@@ -205,6 +205,14 @@ struct TileB
     const uint16_t* pieceComp2 = nullptr;
     const uint32_t* exits2 = nullptr;
     const uint16_t* pieceCoarse = nullptr;
+    // the swimmers' components (with the swim links): every piece (3), the pieces without steep levels (4)
+    const uint32_t* comps3 = nullptr;
+    const uint16_t* pieceComp3 = nullptr;
+    const uint32_t* exits3 = nullptr;
+    const uint32_t* comps4 = nullptr;
+    const uint16_t* pieceComp4 = nullptr;
+    const uint32_t* exits4 = nullptr;
+    const SwimRec* swim = nullptr;
     int tx = 0, tz = 0;
     FileBytes file;
 
@@ -276,7 +284,11 @@ struct TileB
             !in(h.coarseOff, (uint64_t)h.nCoarse * sizeof(CoarseRec) + ((uint64_t)h.nCoarse + 1) * 4) ||
             !in(h.cadjOff, (uint64_t)h.nCAdj * sizeof(CoarseLink)) || !in(h.pieceCoarseOff, (uint64_t)h.nPieces * 2) ||
             !in(h.exitsOff, (uint64_t)h.nExits * 8) || !in(h.exits2Off, (uint64_t)h.nExits * 8) ||
-            !in(h.comps2Off, (uint64_t)h.nComps2 * 4) || !in(h.pieceComp2Off, (uint64_t)h.nPieces * 2))
+            !in(h.comps2Off, (uint64_t)h.nComps2 * 4) || !in(h.pieceComp2Off, (uint64_t)h.nPieces * 2) ||
+            !in(h.exits3Off, (uint64_t)h.nExits * 8) || !in(h.exits4Off, (uint64_t)h.nExits * 8) ||
+            !in(h.comps3Off, (uint64_t)h.nComps3 * 4) || !in(h.pieceComp3Off, (uint64_t)h.nPieces * 2) ||
+            !in(h.comps4Off, (uint64_t)h.nComps4 * 4) || !in(h.pieceComp4Off, (uint64_t)h.nPieces * 2) ||
+            !in(h.swimOff, (uint64_t)h.nSwim * sizeof(SwimRec)))
             return fail("a section lies outside the file");
         pieces = (const PieceRec*)(blob + h.piecesOff);
         adjStart = (const uint32_t*)(blob + h.piecesOff + (size_t)h.nPieces * sizeof(PieceRec));
@@ -292,21 +304,35 @@ struct TileB
         pieceComp2 = (const uint16_t*)(blob + h.pieceComp2Off);
         exits2 = (const uint32_t*)(blob + h.exits2Off);
         pieceCoarse = (const uint16_t*)(blob + h.pieceCoarseOff);
+        comps3 = (const uint32_t*)(blob + h.comps3Off);
+        pieceComp3 = (const uint16_t*)(blob + h.pieceComp3Off);
+        exits3 = (const uint32_t*)(blob + h.exits3Off);
+        comps4 = (const uint32_t*)(blob + h.comps4Off);
+        pieceComp4 = (const uint16_t*)(blob + h.pieceComp4Off);
+        exits4 = (const uint32_t*)(blob + h.exits4Off);
+        swim = (const SwimRec*)(blob + h.swimOff);
         if (adjStart[h.nPieces] > h.nAdj || cadjStart[h.nCoarse] > h.nCAdj)
             return fail("link counts out of range");
         for (uint32_t i = 0; i < h.nPieces; ++i)
         {
             const PieceRec& r = pieces[i];
             if (adjStart[i] > adjStart[i + 1] || r.x1() >= TILE_CELLS || r.z1() >= TILE_CELLS || r.compIdx() >= h.nComps ||
-                pieceCoarse[i] >= h.nCoarse || (pieceComp2[i] != 0xffff && pieceComp2[i] >= h.nComps2))
+                pieceCoarse[i] >= h.nCoarse || (pieceComp2[i] != 0xffff && pieceComp2[i] >= h.nComps2) || pieceComp3[i] >= h.nComps3 ||
+                (pieceComp4[i] != 0xffff && pieceComp4[i] >= h.nComps4))
                 return fail("a piece is out of range");
         }
         for (uint32_t i = 0; i < h.nCoarse; ++i)
             if (cadjStart[i] > cadjStart[i + 1])
                 return fail("a coarse node is out of range");
         for (uint32_t i = 0; i < h.nAdj; ++i)
-            if (adj[i].kind() != 0 && adj[i].off() >= (int)h.nOff)
+            if ((adj[i].kind() == LK_OFFMESH || adj[i].kind() == LK_ONEWAY) && adj[i].off() >= (int)h.nOff)
                 return fail("an off-mesh link is out of range");
+        for (uint32_t i = 0; i < h.nAdj; ++i)
+            if (adj[i].kind() == LK_SWIM && adj[i].swimIndex() >= h.nSwim)
+                return fail("a swim run is out of range");
+        for (uint32_t i = 0; i < h.nSwim; ++i)
+            if (swim[i].line > TILE_CELLS || swim[i].lo > swim[i].hi || swim[i].hi >= TILE_CELLS || swim[i].gap < 1 || swim[i].gap > 15)
+                return fail("a swim run is out of range");
         for (uint32_t i = 0; i < h.nBlocks; ++i)
         {
             const BlockEntry& be = e[i];
@@ -347,7 +373,8 @@ struct NodeLink
     int lo, hi;
     int dir;         // direction of the crossing: 0 -x, 1 +z, 2 +x, 3 -z
     uint8_t group;   // the neighbour's filter groups
-    int kind;        // 0 portal, 1 off-mesh
+    int kind;        // 0 portal, 1 off-mesh (either way), 3 swim run (LinkKind)
+    int gap = 1;     // a swim run: the cells it crosses (1: to the neighbour cell)
     const OffRec* off;
 };
 
@@ -547,7 +574,7 @@ struct MapData
         return t ? &t->coarse[ckey & 0xffffffff] : nullptr;
     }
     // the coarse links of a node: f(neighbour key, link) with the longest portal run as a NodeLink (kind 1: an
-    // off-mesh link, no run)
+    // off-mesh link, no run; kind 3: a swim run)
     template <class F>
     void coarseLinks(int64_t ckey, F&& f) const
     {
@@ -565,7 +592,7 @@ struct MapData
             NodeLink l;
             l.key = pieceKey(tx + dtx[code], tz + dtz[code], c.w0 & 0xffffff);
             l.dir = (int)(c.w0 >> 27) & 3;
-            l.kind = (int)(c.w0 >> 29) & 1;
+            l.kind = ((c.w0 >> 30) & 1) ? LK_SWIM : (int)(c.w0 >> 29) & 1;
             l.group = 0x7f;
             l.off = nullptr;
             l.orient = (l.dir == 0 || l.dir == 2) ? 0 : 1;
@@ -597,7 +624,7 @@ struct MapData
             l.group = 0x7f;  // looked up by the search when its filter needs it
             l.kind = a.kind();
             l.off = nullptr;
-            if (l.kind != 0)
+            if (l.kind == LK_OFFMESH || l.kind == LK_ONEWAY)
             {
                 l.kind = 1;
                 l.off = &t->offm[a.off()];
@@ -607,6 +634,17 @@ struct MapData
                 continue;
             }
             l.orient = (l.dir == 0 || l.dir == 2) ? 0 : 1;
+            if (l.kind == LK_SWIM)
+            {
+                // its own line and run: it may cross inside the piece's rectangle
+                const SwimRec& sr = t->swim[a.swimIndex()];
+                l.line = (l.orient == 0 ? X0 : Z0) + sr.line;
+                l.lo = (l.orient == 0 ? Z0 : X0) + sr.lo;
+                l.hi = (l.orient == 0 ? Z0 : X0) + sr.hi;
+                l.gap = sr.gap;
+                f(l);
+                continue;
+            }
             switch (l.dir)
             {
             case 0: l.line = X0 + p.x0(); break;
@@ -950,23 +988,29 @@ public:
         return 0x3fffff;
     }
     static int64_t pieceKeyOf(const CellRef& r, int k) { return pieceKey(r.t->tx, r.t->tz, pieceId(r, k)); }
-    static uint32_t compOfPiece(const TileB* t, uint32_t id, bool second)
+    // the component tables: bit 0 without steep levels (a filter that excludes them), bit 1 with the swim links (a
+    // filter that includes NAV_WATER)
+    enum CompTable { CT_ALL = 0, CT_NOSTEEP = 1, CT_SWIM = 2, CT_SWIM_NOSTEEP = 3 };
+    static int compTable(bool noSteep, bool swim) { return (noSteep ? CT_NOSTEEP : 0) | (swim ? CT_SWIM : 0); }
+    static uint32_t compOfPiece(const TileB* t, uint32_t id, int table)
     {
-        if (!second)
-            return t->comps[t->pieces[id].compIdx()];
-        const uint16_t i = t->pieceComp2[id];
-        return i == 0xffff ? NO_COMP : t->comps2[i];
+        uint16_t i;
+        switch (table)
+        {
+        case CT_ALL: return t->comps[t->pieces[id].compIdx()];
+        case CT_NOSTEEP: i = t->pieceComp2[id]; return i == 0xffff ? NO_COMP : t->comps2[i];
+        case CT_SWIM: return t->comps3[t->pieceComp3[id]];
+        default: i = t->pieceComp4[id]; return i == 0xffff ? NO_COMP : t->comps4[i];
+        }
     }
-    uint32_t comp(const CellRef& r, int k) const { return compOfPiece(r.t, pieceId(r, k), false); }
-    // the component without steep levels (a filter that excludes them)
-    uint32_t comp2(const CellRef& r, int k) const { return compOfPiece(r.t, pieceId(r, k), true); }
-    // a path from component a to component b exists: the same, or a one-way link from a to b (second: in the
-    // components without steep levels)
-    static bool reaches(const CellRef& r, uint32_t a, uint32_t b, bool second = false)
+    uint32_t comp(const CellRef& r, int k, int table = CT_ALL) const { return compOfPiece(r.t, pieceId(r, k), table); }
+    // a path from component a to component b exists: the same, or a one-way link from a to b (in the given table's
+    // components)
+    static bool reaches(const CellRef& r, uint32_t a, uint32_t b, int table = CT_ALL)
     {
         if (a == b)
             return a != NO_COMP;
-        const uint32_t* x = second ? r.t->exits2 : r.t->exits;
+        const uint32_t* x = table == CT_ALL ? r.t->exits : table == CT_NOSTEEP ? r.t->exits2 : table == CT_SWIM ? r.t->exits3 : r.t->exits4;
         for (uint32_t i = 0; i < r.t->h.nExits; ++i)
             if (x[2 * i] == a && x[2 * i + 1] == b)
                 return true;

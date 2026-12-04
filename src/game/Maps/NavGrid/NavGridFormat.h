@@ -10,8 +10,13 @@
 // up to 256 cells a side (NavGridPieces.h); every piece has its links stored, per portal (a run of linked cell pairs
 // along a shared side, inside the tile or across its edge) and per off-mesh link (offmesh.txt or a spawn exit). A
 // block's entry names its only piece, or a list of the pieces that cover its cells; a level of a cell with several
-// levels carries its index in that list. Above the pieces, a coarse level per 64 x 64-cell cluster, and two component
-// numbers per piece (with and without steep levels). One map index per map (magic "NGM1") lists the tiles.
+// levels carries its index in that list. Above the pieces, a coarse level per 64 x 64-cell cluster, and four component
+// numbers per piece (with and without steep levels, each without and with the swim links). One map index per map
+// (magic "NGM1") lists the tiles.
+// Swim links (format 3) join levels under water that the walk rules leave apart: a swimmer rises from a level within
+// the water column, crosses to the neighbour cell and sinks onto its level, or steps out onto the shore. They are stored
+// per piece as runs along a shared side, as the portals are, with their own kind, and only a filter that includes
+// NAV_WATER takes them; the cells keep the walk links only.
 #pragma once
 #include <atomic>
 #include <cmath>
@@ -30,8 +35,9 @@ static const int NBLOCKS = BLOCKS * BLOCKS;
 static const double CELL = 533.33333333 / TILE_CELLS;
 static const float HQ = 32.0f;
 static const int PIECE_CAP = 256;
-// the format's version: a reader refuses tiles and indexes of another version (2: the sparse block table)
-static const uint32_t VERSION = 2;
+// the format's version: a reader refuses tiles and indexes of another version (2: the sparse block table; 3: the swim
+// links and the swimmers' components)
+static const uint32_t VERSION = 3;
 // the sparse block table: a bitmap of the blocks that are not empty, then the set bits before each of its words
 static const int BITMAP_WORDS = (NBLOCKS + 63) / 64;  // 245
 inline size_t blockTableBytes(uint32_t nBlocks)
@@ -93,8 +99,12 @@ struct PieceRec
     }
 };
 
+// the link kinds: a portal (a run of walk-linked cell pairs), an off-mesh link both ways or one way, a swim run (a run of
+// swim-linked cell pairs along a shared side, taken only by a filter that includes NAV_WATER)
+enum LinkKind { LK_PORTAL = 0, LK_OFFMESH = 1, LK_ONEWAY = 2, LK_SWIM = 3 };
+
 // a link of a piece: neighbour piece id 22 bits, tile code 3 (0 this tile, 1 -x, 2 +x, 3 -z, 4 +z), dir 2 (the
-// crossing's direction, Recast's: 0 -x, 1 +z, 2 +x, 3 -z), kind 2 (0 portal, 1 off-mesh both ways, 2 one way), lo 11, hi 11 (the run along
+// crossing's direction, Recast's: 0 -x, 1 +z, 2 +x, 3 -z), kind 2 (LinkKind), lo 11, hi 11 (the run along
 // the side, tile-local cells; for an off-mesh link lo is its index in the tile's off-mesh table), group 7 (the
 // neighbour's)
 struct AdjRec
@@ -107,6 +117,20 @@ struct AdjRec
     int lo() const { return (int)((v >> 29) & 2047); }
     int hi() const { return (int)((v >> 40) & 2047); }
     uint8_t group() const { return (uint8_t)((v >> 51) & 127); }
+    // a swim run keeps, in place of hi and the group, its length minus one (8 bits), its gap (4 bits: the cells it
+    // crosses, 1 for the neighbour cell) and its boundary line (11 bits, tile-local: the line x or z = line next to the
+    // cell it starts from); a swim pair may cross inside the piece's rectangle (the piece's level there is another
+    // level of the cell)
+    int swimHi() const { return lo() + (int)((v >> 40) & 255); }
+    int swimGap() const { return (int)((v >> 48) & 15); }
+    int swimLine() const { return (int)((v >> 52) & 2047); }
+    static AdjRec makeSwim(uint32_t nb, int tileCode, int dir, int line, int lo, int hi, int gap)
+    {
+        AdjRec a;
+        a.v = (uint64_t)(nb & 0x3fffff) | (uint64_t)tileCode << 22 | (uint64_t)dir << 25 | (uint64_t)LK_SWIM << 27 | (uint64_t)lo << 29 |
+              (uint64_t)((hi - lo) & 255) << 40 | (uint64_t)(gap & 15) << 48 | (uint64_t)(line & 2047) << 52;
+        return a;
+    }
     static AdjRec make(uint32_t nb, int tileCode, int dir, int kind, int lo, int hi, uint8_t group)
     {
         AdjRec a;
@@ -114,6 +138,14 @@ struct AdjRec
               (uint64_t)hi << 40 | (uint64_t)(group & 127) << 51;
         return a;
     }
+};
+
+// a swim run (tile-local cells of the tile whose piece holds the link): the boundary line next to the cells it starts
+// from (x = line for a crossing along x, z = line along z), the run along it, inclusive, and the cells it crosses (1:
+// to the neighbour cell; more: straight across cells without a level the swimmer could stop on)
+struct SwimRec
+{
+    uint16_t line, lo, hi, gap;
 };
 
 // an off-mesh link from a level to a level (global cells)
@@ -124,7 +156,8 @@ struct OffRec
 };
 
 // a link as the file stores it (6 bytes): neighbour 22 bits, tile code 3, dir 2, kind 2, the run's start relative to
-// the piece's side 8 bits, its length minus one 8 bits (for an off-mesh link: its index in the tile's table)
+// the piece's side 8 bits, its length minus one 8 bits (for an off-mesh link: its index in the tile's table); a swim run
+// keeps in place of the run (and the 3 bits above it) its index in the tile's swim table, 19 bits
 struct AdjPacked
 {
     uint16_t w[3];
@@ -135,6 +168,17 @@ struct AdjPacked
     int kind() const { return (int)((v() >> 27) & 3); }
     int off() const { return (int)((v() >> 29) & 255); }
     int len() const { return (int)((v() >> 37) & 255); }
+    uint32_t swimIndex() const { return (uint32_t)((v() >> 29) & 0x7ffff); }
+    static AdjPacked makeSwim(uint32_t nb, int code, int dir, uint32_t index)
+    {
+        const uint64_t x = (uint64_t)(nb & 0x3fffff) | (uint64_t)code << 22 | (uint64_t)dir << 25 | (uint64_t)LK_SWIM << 27 |
+                           (uint64_t)(index & 0x7ffff) << 29;
+        AdjPacked a;
+        a.w[0] = (uint16_t)x;
+        a.w[1] = (uint16_t)(x >> 16);
+        a.w[2] = (uint16_t)(x >> 32);
+        return a;
+    }
     static AdjPacked make(uint32_t nb, int code, int dir, int kind, int off, int len)
     {
         const uint64_t x = (uint64_t)(nb & 0x3fffff) | (uint64_t)code << 22 | (uint64_t)dir << 25 | (uint64_t)kind << 27 |
@@ -170,6 +214,12 @@ struct TileHeader
     uint32_t pieceComp2Off;        // u16 per piece: its index in that table
     uint32_t nBlocks;              // entries in the block table (the blocks that are not empty)
     uint32_t pad;
+    // the swimmers' components (with the swim links): all levels, and without steep levels (u32 numbers; per piece a
+    // u16 index into its table, 0xffff for a steep piece in the second), and the one-way links' pairs in both
+    uint32_t nComps3, comps3Off, pieceComp3Off;
+    uint32_t nComps4, comps4Off, pieceComp4Off;
+    uint32_t exits3Off, exits4Off;
+    uint32_t nSwim, swimOff;       // SwimRec[nSwim]
 };
 
 // the map index (NAME.ngm): the header, then one entry per tile file NAME_AA_BB.ngt (AA = tix + 32, BB = tiz + 32)
@@ -185,6 +235,7 @@ struct MapIndexHeader
     uint64_t levels, pieces;
     uint32_t components, components2;
     uint32_t offMeshLines, offMeshLinks;
+    uint32_t components3, components4;  // the swimmers' components (with and without steep levels)
 };
 struct MapIndexTile
 {
@@ -194,8 +245,9 @@ struct MapIndexTile
     uint32_t reserved;
 };
 
-// a coarse link: w0 neighbour coarse number 24 bits, tile code 3 (bits 24-26), dir 2 (27-28), kind 1 (29: off-mesh);
-// w1 the longest portal run between the two nodes: line 11 bits (tile-local), lo 11, length minus one 9
+// a coarse link: w0 neighbour coarse number 24 bits, tile code 3 (bits 24-26), dir 2 (27-28), kind 1 (29: off-mesh),
+// swim 1 (30: the link is a swim run, taken only by a filter that includes NAV_WATER);
+// w1 the longest portal (or swim) run between the two nodes: line 11 bits (tile-local), lo 11, length minus one 9
 struct CoarseLink
 {
     uint32_t w0, w1;

@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 
 namespace MMAP
 {
@@ -517,6 +519,91 @@ namespace MMAP
         return settleFrom(ymax) < 0;
     }
 
+    bool CnWorld::freeAt(float x, float zc, const std::vector<CnHit>& hits, float y) const
+    {
+        const float tol = cfg.contact;
+        const float cy = y + cfg.height * 0.5f;
+        for (const CnHit& h : hits)
+        {
+            if (!(h.lo + tol < y && y < h.hi - tol))
+                continue;
+            const CnTri& t = tris[h.tri];
+            const float d = t.n[0] * (x - t.v[0]) + t.n[1] * (cy - t.v[1]) + t.n[2] * (zc - t.v[2]);
+            if (d > 0 || std::fabs(t.n[1]) >= cfg.flatFace)
+                return false;
+        }
+        return true;
+    }
+
+    bool CnWorld::swimMove(float cx, float cz, const std::vector<CnHit>& hc, const CnLevel& a,
+                           float nx, float nz, const std::vector<CnHit>& hn, const CnLevel& b, float z,
+                           const std::vector<CnMid>* mid, bool columns) const
+    {
+        const float tol = cfg.contact;
+        // a vertical move from y0 to y1 (either way), the body free at every height on the way: sampled every half
+        // yard and at both ends, which no face can slip between, since a face's interval is at least the body's
+        // height long
+        auto column = [&](float x, float zc, const std::vector<CnHit>& hits, float y0, float y1) -> bool
+        {
+            const float lo = std::min(y0, y1), hi = std::max(y0, y1);
+            for (float y = lo; y < hi; y += 0.5f)
+                if (!freeAt(x, zc, hits, y))
+                    return false;
+            return freeAt(x, zc, hits, hi);
+        };
+        // over the cells crossed between the two (a crossing of more than one cell), the body free at z
+        if (mid)
+            for (const CnMid& m : *mid)
+                if (!freeAt(m.x, m.z, *m.hits, z))
+                    return false;
+        // the horizontal sweep at z, as move's, against the faces of both cells and of the cells between
+        const float dx = nx - cx, dz = nz - cz;
+        const float dl = std::sqrt(dx * dx + dz * dz);
+        const float dir[2] = { dx / dl, dz / dl };
+        const float r = cfg.radius - cfg.contact;
+        auto sweepBlocks = [&](const CnHit* startHit, int tri) -> bool
+        {
+            const CnTri& t = tris[tri];
+            if (!(t.n[0] * dir[0] + t.n[2] * dir[1] < -1e-5f))
+                return false;
+            if (startHit && startHit->lo + tol < z && z < startHit->hi - tol)
+                return false;  // already overlapping at the start
+            float lo, hi, s;
+            if (!footprint(t, cx, cz, nx, nz, r, lo, hi, s))
+                return false;
+            return lo + tol < z && z < hi - tol;
+        };
+        for (const CnHit& h : hc)
+            if (sweepBlocks(&h, h.tri))
+                return false;
+        auto seen = [&](int tri, const std::vector<CnHit>* upto) -> bool
+        {
+            for (const CnHit& g : hc)
+                if (g.tri == tri)
+                    return true;
+            if (mid)
+                for (const CnMid& m : *mid)
+                {
+                    if (m.hits == upto)
+                        break;
+                    for (const CnHit& g : *m.hits)
+                        if (g.tri == tri)
+                            return true;
+                }
+            return false;
+        };
+        if (mid)
+            for (const CnMid& m : *mid)
+                for (const CnHit& h : *m.hits)
+                    if (!seen(h.tri, m.hits) && sweepBlocks(nullptr, h.tri))
+                        return false;
+        for (const CnHit& h : hn)
+            if (!seen(h.tri, nullptr) && sweepBlocks(nullptr, h.tri))
+                return false;
+        return !columns || (column(cx, cz, hc, a.t + cfg.lift, z) && column(nx, nz, hn, b.t + cfg.lift, z));
+    }
+
+
     void CnGrid::build(const CnWorld& world, int cells, float originX, float originZ, float cellSize, CnStats& st)
     {
         w = cells;
@@ -629,6 +716,182 @@ namespace MMAP
             std::swap(prevHits, curHits);
         }
         st.levels = (long)levels.size();
+    }
+
+    void CnGrid::swimLinks(const CnWorld& world, const std::vector<uint32_t>& lstart, const std::vector<float>& ltop,
+                           float swimDepth, std::vector<CnSwim>& out, CnStats& st) const
+    {
+        const double t0 = nowSec();
+        const float tol = world.cfg.contact;
+        static const int DX[4] = { -1, 0, 1, 0 }, DZ[4] = { 0, 1, 0, -1 };
+        // per level: the water surface over it when it lies in deep water, else NAN
+        std::vector<float> surface(levels.size(), NAN);
+        for (int c = 0; c < w * w; ++c)
+            for (uint32_t k = start[c]; k < start[c + 1]; ++k)
+                for (uint32_t q = lstart[c]; q < lstart[c + 1]; ++q)
+                    if (ltop[q] > levels[k].t)
+                    {
+                        if (ltop[q] - levels[k].t > swimDepth)
+                            surface[k] = ltop[q];
+                        break;
+                    }
+        // the hits of the rows within SWIM_GAP of the current one, computed when first needed
+        const int ringN = 2 * SWIM_GAP + 1;
+        std::vector<int> ringRow(ringN, -1);
+        std::vector<std::vector<std::vector<CnHit>>> ringHits(ringN, std::vector<std::vector<CnHit>>(w));
+        std::vector<std::vector<uint8_t>> ringHave(ringN, std::vector<uint8_t>(w, 0));
+        auto hitsOf = [&](int i, int j) -> const std::vector<CnHit>&
+        {
+            const int r = j % ringN;
+            if (ringRow[r] != j)
+            {
+                ringRow[r] = j;
+                std::fill(ringHave[r].begin(), ringHave[r].end(), 0);
+            }
+            if (!ringHave[r][i])
+            {
+                ringHave[r][i] = 1;
+                world.hitsAt(cx(i), cz(j), ringHits[r][i]);
+            }
+            return ringHits[r][i];
+        };
+        // per level, its column: the body rising from it is free at every half-yard sample up to freeTo, and the first
+        // sample found blocked is blockedAt (+inf while none); extended as the moves need it
+        std::vector<float> freeTo(levels.size(), -1e30f), blockedAt(levels.size(), 1e30f);
+        // the rise from level k of cell (i, j) to y: every sample below y and y itself free (as swimMove's column)
+        auto columnOk = [&](uint32_t k, int ci, int cj, const std::vector<CnHit>& hits, float y) -> bool
+        {
+            const float base = levels[k].t + world.cfg.lift;
+            if (y < base)
+                return true;
+            if (y >= blockedAt[k])
+                return false;
+            if (freeTo[k] < base)
+                freeTo[k] = base - 0.5f;
+            const float x = cx(ci), z = cz(cj);
+            while (freeTo[k] + 0.5f < y)
+            {
+                const float s = freeTo[k] + 0.5f;
+                if (!world.freeAt(x, z, hits, s))
+                {
+                    blockedAt[k] = s;
+                    return false;
+                }
+                freeTo[k] = s;
+            }
+            return world.freeAt(x, z, hits, y);
+        };
+        std::unordered_set<uint64_t> done;  // the level pairs linked so far (lower level index first)
+        std::vector<CnMid> mid;
+        std::vector<float> zs;
+        CnLevel water{};  // the water surface as a level the swimmer steps from: terrain
+        water.terrain = 1;
+        for (int j = 0; j < w; ++j)
+            for (int i = 0; i < w; ++i)
+            {
+                const int c = i + j * w;
+                for (uint32_t ka = start[c]; ka < start[c + 1]; ++ka)
+                {
+                    const float sA = surface[ka];
+                    if (std::isnan(sA) || ka - start[c] > 254)
+                        continue;
+                    const CnLevel& A = levels[ka];
+                    for (int d = 0; d < 4; ++d)
+                    {
+                        // the walk link in this direction carries the swimmer on: no crossing of more than one cell
+                        bool linked = A.con[d] != 0xff;
+                        for (int K = 1; K <= SWIM_GAP; ++K)
+                        {
+                            if (K > 1 && linked)
+                                break;
+                            const int ni = i + DX[d] * K, nj = j + DZ[d] * K;
+                            if (ni < 0 || nj < 0 || ni >= w || nj >= w)
+                                break;
+                            const int n = ni + nj * w;
+                            if (start[n] == start[n + 1])
+                                continue;
+                            bool any = false;
+                            for (uint32_t kb = start[n]; kb < start[n + 1]; ++kb)
+                            {
+                                if (K == 1 && A.con[d] == (uint8_t)(kb - start[n]))
+                                    continue;  // walk-linked
+                                if (kb - start[n] > 254)
+                                    continue;
+                                const uint64_t key = (uint64_t)std::min(ka, kb) << 32 | std::max(ka, kb);
+                                if (done.count(key))
+                                {
+                                    any = true;
+                                    continue;
+                                }
+                                const CnLevel& B = levels[kb];
+                                const float sB = surface[kb];
+                                const bool deepB = !std::isnan(sB);
+                                // the feet heights the swimmer may cross at
+                                const float zlo = std::max(A.t, B.t) + world.cfg.lift;
+                                const float zhi = deepB ? std::min(sA, sB) : sA + world.stepLimit(water, B);
+                                if (!(zlo <= zhi))
+                                    continue;
+                                ++st.swimTried;
+                                const std::vector<CnHit>& hc = hitsOf(i, j);
+                                const std::vector<CnHit>& hn = hitsOf(ni, nj);
+                                mid.clear();
+                                for (int k = 1; k < K; ++k)
+                                    mid.push_back({ cx(i + DX[d] * k), cz(j + DZ[d] * k), &hitsOf(i + DX[d] * k, j + DZ[d] * k) });
+                                const float ax = cx(i), az = cz(j), bx = cx(ni), bz = cz(nj);
+                                // the heights to try: the lowest, just below and just above every face, the highest
+                                zs.clear();
+                                zs.push_back(zlo);
+                                auto addFaces = [&](const std::vector<CnHit>& hl) {
+                                    for (const CnHit& h : hl)
+                                        for (float y : { h.lo + tol - 0.01f, h.hi - tol + 0.01f })
+                                            if (y > zlo && y < zhi)
+                                                zs.push_back(y);
+                                };
+                                addFaces(hc);
+                                addFaces(hn);
+                                for (const CnMid& m : mid)
+                                    addFaces(*m.hits);
+                                zs.push_back(zhi);
+                                std::sort(zs.begin(), zs.end());
+                                std::vector<CnMid> rmid(mid.rbegin(), mid.rend());
+                                bool f = false, g = false;
+                                for (float z : zs)
+                                {
+                                    // the two columns first (memoized): a height either column does not reach ends the
+                                    // tries, since every higher one is blocked as well
+                                    if (!columnOk(ka, i, j, hc, z) || !columnOk(kb, ni, nj, hn, z))
+                                    {
+                                        if (z >= blockedAt[ka] || z >= blockedAt[kb])
+                                            break;
+                                        continue;
+                                    }
+                                    if (!f && world.swimMove(ax, az, hc, A, bx, bz, hn, B, z, K > 1 ? &mid : nullptr, false))
+                                        f = true;
+                                    if (!g && world.swimMove(bx, bz, hn, B, ax, az, hc, A, z, K > 1 ? &rmid : nullptr, false))
+                                        g = true;
+                                    if (f && g)
+                                        break;
+                                }
+                                if (!(f && g))
+                                    continue;
+                                done.insert(key);
+                                any = true;
+                                const uint8_t la = (uint8_t)(ka - start[c]), lb = (uint8_t)(kb - start[n]);
+                                out.push_back({ (int32_t)c, la, (uint8_t)d, lb, (uint8_t)K });
+                                out.push_back({ (int32_t)n, lb, (uint8_t)((d + 2) & 3), la, (uint8_t)K });
+                                ++st.swimLinks;
+                                if (!deepB)
+                                    ++st.swimExits;
+                                if (K > 1)
+                                    ++st.swimGaps;
+                            }
+                            if (any)
+                                linked = true;
+                        }
+                    }
+                }
+            }
+        st.secSwim += nowSec() - t0;
     }
 
     int CnGrid::areas(std::vector<int>& area) const

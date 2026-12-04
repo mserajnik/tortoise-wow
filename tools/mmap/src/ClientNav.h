@@ -87,7 +87,27 @@ namespace MMAP
     struct CnStats
     {
         long cells = 0, hitTests = 0, levels = 0, links = 0, oneWay = 0, fastLinks = 0, sweeps = 0;
-        double secLevels = 0, secLinks = 0;
+        long swimTried = 0, swimLinks = 0, swimExits = 0, swimGaps = 0;
+        double secLevels = 0, secLinks = 0, secSwim = 0;
+    };
+
+    // ngswim: a swim link of the grid, level k of a cell to level kb of its neighbour in Recast direction dir (the
+    // stage's record, NavGrid::DSwim)
+    struct CnSwim
+    {
+        int32_t cell;
+        uint8_t k, dir, kb, gap;  // gap: the cells crossed, 1 for the neighbour cell
+    };
+
+    // ngswim: the longest swim crossing, in cells (4 yd): from a level in deep water straight across cells without a
+    // level the swimmer could stop on (a steep bank, a post, a rock) to a level up to this many cells away
+    static const int SWIM_GAP = 15;
+
+    // ngswim: a cell crossed between the two ends of a swim move: its centre and its hits
+    struct CnMid
+    {
+        float x, z;
+        const std::vector<CnHit>* hits;
     };
 
     class CnWorld
@@ -131,6 +151,21 @@ namespace MMAP
         // the step (the pair's riser limit, at most cfg.stepLift) or to the first face above, sweep there, settle on b.
         bool move(float cx, float cz, const std::vector<CnHit>& hc, const CnLevel& a,
                   float nx, float nz, const std::vector<CnHit>& hn, const CnLevel& b) const;
+
+        // ngswim: a swimmer's move from level a at c to level b at n with its feet at height z: the rise from a to z
+        // (stopped by a face that looks down, or by a flat face from either side), the horizontal sweep at z (as
+        // move's), the body free at z over n, and the sink from z onto b (stopped by a face that looks up, or by a flat
+        // face from either side).
+        // mid: the cells crossed between c and n (a crossing of more than one cell), in order from c, whose faces the
+        // sweep meets too and over which the body must be free at z.
+        // columns: false when the caller has checked the rise and the sink itself (freeAt over each column).
+        bool swimMove(float cx, float cz, const std::vector<CnHit>& hc, const CnLevel& a,
+                      float nx, float nz, const std::vector<CnHit>& hn, const CnLevel& b, float z,
+                      const std::vector<CnMid>* mid = nullptr, bool columns = true) const;
+
+        // ngswim: the body is free with its feet at y over (x, z) among the hits there (the level rule of levelsAt: a
+        // wall blocks a body whose centre lies in front of it, a floor or ceiling from either side).
+        bool freeAt(float x, float z, const std::vector<CnHit>& hits, float y) const;
 
         // Riser limit between two levels.
         float stepLimit(const CnLevel& a, const CnLevel& b) const
@@ -179,6 +214,19 @@ namespace MMAP
         std::vector<OneWay> oneway;
 
         void build(const CnWorld& world, int cells, float originX, float originZ, float cellSize, CnStats& st);
+
+        // ngswim: the swim links. lstart (w*w + 1) and ltop give each cell's water surfaces (liquid of the water class),
+        // ascending. A level is in deep water when the lowest water surface above it lies more than swimDepth above it
+        // (the server's TerrainInfo::IsSwimmable: 1.5 yd). From a level in deep water, in each direction, a level of the
+        // neighbour cell that the walk links do not join is swim-linked when the swimmer's move (CnWorld::swimMove)
+        // succeeds both ways at some feet height from the higher level plus cfg.lift up to the water surface (both
+        // surfaces when both are deep), or up to the surface plus the step limit onto a level not in deep water
+        // (stepping out onto a shore, a dock or a shallow floor; the water surface counts as terrain). Where the level
+        // has neither a walk link nor a swim link in that direction, the same test runs across 2 to SWIM_GAP cells to
+        // the first cell with a level it reaches (the cells between have no level the swimmer could stop on). Both
+        // directions of each link go to out.
+        void swimLinks(const CnWorld& world, const std::vector<uint32_t>& lstart, const std::vector<float>& ltop,
+                       float swimDepth, std::vector<CnSwim>& out, CnStats& st) const;
 
         // The areas: the sets of levels that the links join. area[k] is the area of level k; the areas are
         // numbered 0 to count-1 in the order of their first level, so the same grid gives the same numbers.

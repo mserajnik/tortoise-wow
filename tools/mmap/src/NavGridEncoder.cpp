@@ -66,6 +66,9 @@ struct EdgeLine
     std::vector<uint32_t> pc;
     std::vector<uint32_t> bstart;
     std::vector<float> bt;
+    // ngswim: per edge level (sstart, size levels + 1) the heights of its swim partners in the ring across the edge
+    std::vector<uint32_t> sstart;
+    std::vector<float> sbt;
 };
 struct EdgeInfo
 {
@@ -77,10 +80,13 @@ static void edgeLine(const OwnView& o, const std::vector<int32_t>& piece, bool e
 {
     e.start.assign(1, 0);
     e.bstart.assign(1, 0);
+    e.sstart.assign(1, 0);
     for (int q = 0; q < TILE_CELLS; ++q)
     {
         const int i = east ? TILE_CELLS - 1 : q, j = east ? q : TILE_CELLS - 1;
         const int dir = east ? 2 : 1;
+        const int bi = east ? i + 1 : i, bj = east ? j : j + 1;
+        const int bc = (bi + o.b) + (bj + o.b) * o.d.w;
         for (uint32_t k = 0; k < o.n(i, j); ++k)
         {
             const DLevel& L = o.L(i, j, k);
@@ -88,13 +94,35 @@ static void edgeLine(const OwnView& o, const std::vector<int32_t>& piece, bool e
             e.con.push_back(L.con[dir]);
             e.ter.push_back(L.terrain() ? 1 : 0);
             e.pc.push_back((uint32_t)piece[o.s(i, j) + k]);
+            const uint32_t lk = o.s(i, j) + k;
+            for (uint32_t x = o.d.swimStart[lk]; x < o.d.swimStart[lk + 1]; ++x)
+                if (o.d.swims[x].dir == dir && o.d.swims[x].gap == 1 && o.d.swims[x].kb < o.d.count(bc))
+                    e.sbt.push_back(o.d.levels[o.d.start[bc] + o.d.swims[x].kb].t);
+            e.sstart.push_back((uint32_t)e.sbt.size());
         }
         e.start.push_back((uint32_t)e.t.size());
-        const int bi = east ? i + 1 : i, bj = east ? j : j + 1;
-        const int bc = (bi + o.b) + (bj + o.b) * o.d.w;
         for (uint32_t k = o.d.start[bc]; k < o.d.start[bc + 1]; ++k)
             e.bt.push_back(o.d.levels[k].t);
         e.bstart.push_back((uint32_t)e.bt.size());
+    }
+}
+
+// ngswim: the swim partners of level k of own cell (i, j) in direction dir: f(level, gap) with the partner a level of
+// the cell gap cells away (which may lie in the border ring, or beyond it: then left out)
+template <class F>
+static void forSwims(const OwnView& o, int i, int j, uint32_t k, int dir, F&& f)
+{
+    const uint32_t lk = o.s(i, j) + k;
+    for (uint32_t x = o.d.swimStart[lk]; x < o.d.swimStart[lk + 1]; ++x)
+    {
+        const DSwim& sw = o.d.swims[x];
+        if (sw.dir != dir)
+            continue;
+        const int ni = i + dirX(dir) * sw.gap, nj = j + dirZ(dir) * sw.gap;
+        if (ni < -o.b || nj < -o.b || ni >= TILE_CELLS + o.b || nj >= TILE_CELLS + o.b)
+            continue;
+        if (sw.kb < o.d.count(o.cidx(ni, nj)))
+            f((int)sw.kb, (int)sw.gap);
     }
 }
 
@@ -104,6 +132,8 @@ struct Stats
     long fileBytes = 0, cellBytes = 0, pieceBytes = 0, adjBytes = 0, compBytes = 0, offBytes = 0, entryBytes = 0;
     long derived = 0, modelLevels = 0, coarse = 0, coarseBytes = 0;
     long xAgree = 0, xMineOnly = 0, xTheirsOnly = 0, xNoLevel = 0;
+    long swimPairs = 0, swimRuns = 0, xSwimAgree = 0, xSwimMiss = 0, swimCoarse = 0, swimBytes = 0, swimGapPairs = 0, swimEdgeGaps = 0;
+    long verifySwims = 0, verifySwimErrors = 0;
     long verifyLevels = 0, verifyErrors = 0, verifyPieces = 0, verifyPieceErrors = 0, verifyPortals = 0, verifyPortalErrors = 0;
     double maxHeightErr = 0;
     void add(const Stats& s)
@@ -116,6 +146,9 @@ struct Stats
         adjBytes += s.adjBytes; compBytes += s.compBytes; offBytes += s.offBytes; entryBytes += s.entryBytes;
         derived += s.derived; modelLevels += s.modelLevels;
         xAgree += s.xAgree; xMineOnly += s.xMineOnly; xTheirsOnly += s.xTheirsOnly; xNoLevel += s.xNoLevel;
+        swimPairs += s.swimPairs; swimRuns += s.swimRuns; xSwimAgree += s.xSwimAgree; xSwimMiss += s.xSwimMiss;
+        swimCoarse += s.swimCoarse; verifySwims += s.verifySwims; verifySwimErrors += s.verifySwimErrors;
+        swimGapPairs += s.swimGapPairs; swimEdgeGaps += s.swimEdgeGaps;
         verifyLevels += s.verifyLevels; verifyErrors += s.verifyErrors; verifyPieces += s.verifyPieces;
         verifyPieceErrors += s.verifyPieceErrors; verifyPortals += s.verifyPortals; verifyPortalErrors += s.verifyPortalErrors;
         maxHeightErr = std::max(maxHeightErr, s.maxHeightErr);
@@ -562,6 +595,124 @@ struct Encoder
                     own.push_back({ R.mine, AdjRec::make(R.theirs, 3, 3, 0, lo, hi, ng) });
                     foreignS.push_back({ R.theirs, AdjRec::make(R.mine, 4, 1, 0, lo, hi, rects[R.mine].group) });
                 }
+                r = e;
+            }
+        }
+        // ngswim: the swim runs, runs of swim-linked level pairs along a shared side between two pieces, inside the tile
+        // and across its west and south edges where both tiles' grids agree on the pair (as for the walk links)
+        {
+            // a lies west (south) of b, gap cells apart; line is the boundary east (north) of a's cell
+            struct Rec { uint32_t a, b; int orient, gap, line, along; };
+            std::vector<Rec> recs;
+            for (int j = 0; j < TILE_CELLS; ++j)
+                for (int i = 0; i < TILE_CELLS; ++i)
+                    for (uint32_t k = 0; k < o.n(i, j); ++k)
+                    {
+                        const uint32_t a = (uint32_t)piece[o.s(i, j) + k];
+                        for (int dir : { 2, 1 })
+                            forSwims(o, i, j, k, dir, [&](int kb, int gap) {
+                                const int ni = i + dirX(dir) * gap, nj = j + dirZ(dir) * gap;
+                                if (ni >= TILE_CELLS || nj >= TILE_CELLS)
+                                {
+                                    // across the tile's edge: only the neighbour cell's pairs are agreed between the tiles
+                                    if (gap > 1)
+                                        st.swimEdgeGaps++;
+                                    return;
+                                }
+                                const uint32_t b = (uint32_t)piece[o.s(ni, nj) + kb];
+                                st.swimPairs++;
+                                st.swimGapPairs += gap > 1;
+                                if (b != a)
+                                    recs.push_back({ a, b, dir == 2 ? 0 : 1, gap, dir == 2 ? i + 1 : j + 1, dir == 2 ? j : i });
+                            });
+                    }
+            std::sort(recs.begin(), recs.end(), [](const Rec& x, const Rec& y) {
+                return std::tie(x.a, x.b, x.orient, x.gap, x.line, x.along) < std::tie(y.a, y.b, y.orient, y.gap, y.line, y.along);
+            });
+            for (size_t r = 0; r < recs.size();)
+            {
+                size_t e = r + 1;
+                while (e < recs.size() && recs[e].a == recs[r].a && recs[e].b == recs[r].b && recs[e].orient == recs[r].orient &&
+                       recs[e].gap == recs[r].gap && recs[e].line == recs[r].line && recs[e].along == recs[e - 1].along + 1 &&
+                       recs[e].along - recs[r].along <= 255)
+                    ++e;
+                const Rec& R = recs[r];
+                const int lo = R.along, hi = recs[e - 1].along;
+                // b's side: the boundary west (south) of b's cell, gap - 1 lines further
+                own.push_back({ R.a, AdjRec::makeSwim(R.b, 0, R.orient == 0 ? 2 : 1, R.line, lo, hi, R.gap) });
+                own.push_back({ R.b, AdjRec::makeSwim(R.a, 0, R.orient == 0 ? 0 : 3, R.line + R.gap - 1, lo, hi, R.gap) });
+                st.swimRuns += 2;
+                r = e;
+            }
+            std::vector<XRec> xs;
+            for (int side = 0; side < 2; ++side)
+            {
+                const EdgeInfo* N = side == 0 ? W : S;
+                const int dir = side == 0 ? 0 : 3;
+                for (int q = 0; q < TILE_CELLS; ++q)
+                {
+                    const int i = side == 0 ? 0 : q, j = side == 0 ? q : 0;
+                    const int bi = side == 0 ? -1 : i, bj = side == 0 ? j : -1;
+                    const uint32_t bs = d.start[o.cidx(bi, bj)];
+                    for (uint32_t k = 0; k < o.n(i, j); ++k)
+                    {
+                        const float tk = o.L(i, j, k).t;
+                        forSwims(o, i, j, k, dir, [&](int kb, int gap) {
+                            if (gap > 1)
+                                return;  // counted from the other tile (st.swimEdgeGaps)
+                            if (!N)
+                            {
+                                st.xSwimMiss++;
+                                return;
+                            }
+                            const EdgeLine& e = side == 0 ? N->east : N->north;
+                            const float tb = d.levels[bs + kb].t;
+                            int best = -1;
+                            float bd = LINK_TOL;
+                            for (uint32_t m = e.start[q]; m < e.start[q + 1]; ++m)
+                                if (fabsf(e.t[m] - tb) <= bd)
+                                {
+                                    bd = fabsf(e.t[m] - tb);
+                                    best = (int)m;
+                                }
+                            bool back = false;
+                            if (best >= 0)
+                                for (uint32_t x = e.sstart[best]; x < e.sstart[best + 1] && !back; ++x)
+                                    back = fabsf(e.sbt[x] - tk) <= LINK_TOL;
+                            if (!back)
+                            {
+                                st.xSwimMiss++;
+                                return;
+                            }
+                            st.xSwimAgree++;
+                            xs.push_back({ (uint32_t)piece[o.s(i, j) + k], e.pc[best], side, q });
+                        });
+                    }
+                }
+            }
+            std::sort(xs.begin(), xs.end(), [](const XRec& x, const XRec& y) {
+                return std::tie(x.side, x.mine, x.theirs, x.along) < std::tie(y.side, y.mine, y.theirs, y.along);
+            });
+            for (size_t r = 0; r < xs.size();)
+            {
+                size_t e = r + 1;
+                while (e < xs.size() && xs[e].side == xs[r].side && xs[e].mine == xs[r].mine && xs[e].theirs == xs[r].theirs &&
+                       xs[e].along == xs[e - 1].along + 1 && xs[e].along - xs[r].along <= 255)
+                    ++e;
+                const XRec& R = xs[r];
+                const int lo = R.along, hi = xs[e - 1].along;
+                // the line is 0 on this tile's side and TILE_CELLS on the neighbour's
+                if (R.side == 0)
+                {
+                    own.push_back({ R.mine, AdjRec::makeSwim(R.theirs, 1, 0, 0, lo, hi, 1) });
+                    foreignW.push_back({ R.theirs, AdjRec::makeSwim(R.mine, 2, 2, TILE_CELLS, lo, hi, 1) });
+                }
+                else
+                {
+                    own.push_back({ R.mine, AdjRec::makeSwim(R.theirs, 3, 3, 0, lo, hi, 1) });
+                    foreignS.push_back({ R.theirs, AdjRec::makeSwim(R.mine, 4, 1, TILE_CELLS, lo, hi, 1) });
+                }
+                st.swimRuns += 2;
                 r = e;
             }
         }
@@ -1035,8 +1186,8 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
     for (auto& kv : E.work)
         for (const auto& pa : kv.second.adj)
         {
-            if (pa.second.kind() == 2)
-                continue;  // one-way: joins no component (a path exists only one way)
+            if (pa.second.kind() == LK_ONEWAY || pa.second.kind() == LK_SWIM)
+                continue;  // one-way: joins no component (a path exists only one way); swim: the swimmers' components
             auto it = first.find({ kv.first.first + dtx[pa.second.tileCode()], kv.first.second + dtz[pa.second.tileCode()] });
             if (it == first.end())
                 continue;
@@ -1058,7 +1209,7 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
     for (auto& kv : E.work)
         for (const auto& pa : kv.second.adj)
         {
-            if (pa.second.kind() == 2 || (kv.second.group[pa.first] & 2))
+            if (pa.second.kind() == LK_ONEWAY || pa.second.kind() == LK_SWIM || (kv.second.group[pa.first] & 2))
                 continue;
             auto it = first.find({ kv.first.first + dtx[pa.second.tileCode()], kv.first.second + dtz[pa.second.tileCode()] });
             if (it == first.end())
@@ -1085,6 +1236,47 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
         const uint32_t root = find((uint32_t)r);
         if (dense[root] == 0xffffffff)
             dense[root] = ncomp++;
+    }
+    // ngswim: the swimmers' components, with the swim links: over every piece (3), and over the pieces without steep
+    // levels (4)
+    std::vector<uint32_t> parent3(np), parent4(np);
+    auto findIn = [](std::vector<uint32_t>& par, uint32_t x) {
+        while (par[x] != x)
+        {
+            par[x] = par[par[x]];
+            x = par[x];
+        }
+        return x;
+    };
+    for (int variant = 3; variant <= 4; ++variant)
+    {
+        std::vector<uint32_t>& par = variant == 3 ? parent3 : parent4;
+        std::iota(par.begin(), par.end(), 0);
+        for (auto& kv : E.work)
+            for (const auto& pa : kv.second.adj)
+            {
+                if (pa.second.kind() == LK_ONEWAY || (variant == 4 && (kv.second.group[pa.first] & 2)))
+                    continue;
+                const std::pair<int, int> nk{ kv.first.first + dtx[pa.second.tileCode()], kv.first.second + dtz[pa.second.tileCode()] };
+                auto it = first.find(nk);
+                if (it == first.end())
+                    continue;
+                if (variant == 4 && (E.work.find(nk)->second.group[pa.second.nb()] & 2))
+                    continue;
+                const uint32_t a = findIn(par, (uint32_t)(first[kv.first] + pa.first)), b = findIn(par, (uint32_t)(it->second + pa.second.nb()));
+                if (a != b)
+                    par[std::max(a, b)] = std::min(a, b);
+            }
+    }
+    std::vector<uint32_t> dense3(np, 0xffffffff), dense4(np, 0xffffffff);
+    uint32_t ncomp3 = 0, ncomp4 = 0;
+    for (uint64_t r = 0; r < np; ++r)
+    {
+        const uint32_t r3 = findIn(parent3, (uint32_t)r), r4 = findIn(parent4, (uint32_t)r);
+        if (dense3[r3] == 0xffffffff)
+            dense3[r3] = ncomp3++;
+        if (dense4[r4] == 0xffffffff)
+            dense4[r4] = ncomp4++;
     }
     // the coarse level: per tile, the connected sets of pieces of each 64 x 64 cluster (by the piece's lower corner)
     {
@@ -1165,18 +1357,23 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
             t.join();
     }
     // the one-way links as pairs of components (from, to): a path from the first to the second exists
-    std::vector<uint32_t> exitPairs, exitPairs2;
+    std::vector<uint32_t> exitPairs, exitPairs2, exitPairs3, exitPairs4;
     for (auto& kv : E.work)
         for (const auto& pa : kv.second.adj)
-            if (pa.second.kind() == 2)
+            if (pa.second.kind() == LK_ONEWAY)
             {
                 auto it = first.find({ kv.first.first + dtx[pa.second.tileCode()], kv.first.second + dtz[pa.second.tileCode()] });
                 if (it == first.end())
                     continue;
-                exitPairs.push_back(dense[find((uint32_t)(first[kv.first] + pa.first))]);
-                exitPairs.push_back(dense[find((uint32_t)(it->second + pa.second.nb()))]);
-                exitPairs2.push_back(dense2[find2((uint32_t)(first[kv.first] + pa.first))]);
-                exitPairs2.push_back(dense2[find2((uint32_t)(it->second + pa.second.nb()))]);
+                const uint32_t pf = (uint32_t)(first[kv.first] + pa.first), pt = (uint32_t)(it->second + pa.second.nb());
+                exitPairs.push_back(dense[find(pf)]);
+                exitPairs.push_back(dense[find(pt)]);
+                exitPairs2.push_back(dense2[find2(pf)]);
+                exitPairs2.push_back(dense2[find2(pt)]);
+                exitPairs3.push_back(dense3[findIn(parent3, pf)]);
+                exitPairs3.push_back(dense3[findIn(parent3, pt)]);
+                exitPairs4.push_back(dense4[findIn(parent4, pf)]);
+                exitPairs4.push_back(dense4[findIn(parent4, pt)]);
             }
     Stats& T = E.total;
     T.offLinks = offOk;
@@ -1263,18 +1460,73 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                     }
                     pieceComp2[p] = (uint16_t)it->second;
                 }
+                // ngswim: the swimmers' components (every piece; and without steep pieces, 0xffff for a steep one)
+                std::vector<uint32_t> comps3, comps4;
+                std::vector<uint16_t> pieceComp3(n), pieceComp4(n);
+                {
+                    std::map<uint32_t, uint32_t> cidx3, cidx4;
+                    for (uint32_t p = 0; p < n; ++p)
+                    {
+                        const uint32_t g = (uint32_t)(first[key] + p);
+                        const uint32_t c3 = dense3[findIn(parent3, g)];
+                        auto it3 = cidx3.find(c3);
+                        if (it3 == cidx3.end())
+                        {
+                            it3 = cidx3.emplace(c3, (uint32_t)comps3.size()).first;
+                            comps3.push_back(c3);
+                        }
+                        if (it3->second > 65534)
+                        {
+                            fprintf(stderr, "too many swimmers' components in a tile\n");
+                            exit(1);
+                        }
+                        pieceComp3[p] = (uint16_t)it3->second;
+                        if (rr[p * 5 + 4] & 2)
+                        {
+                            pieceComp4[p] = 0xffff;
+                            continue;
+                        }
+                        const uint32_t c4 = dense4[findIn(parent4, g)];
+                        auto it4 = cidx4.find(c4);
+                        if (it4 == cidx4.end())
+                        {
+                            it4 = cidx4.emplace(c4, (uint32_t)comps4.size()).first;
+                            comps4.push_back(c4);
+                        }
+                        if (it4->second > 65534)
+                        {
+                            fprintf(stderr, "too many swimmers' components without steep levels in a tile\n");
+                            exit(1);
+                        }
+                        pieceComp4[p] = (uint16_t)it4->second;
+                    }
+                }
                 // by piece, then by the link itself: the neighbours' threads append their links in any order
                 std::sort(tw.adj.begin(), tw.adj.end(), [](const std::pair<uint32_t, AdjRec>& a, const std::pair<uint32_t, AdjRec>& b) {
                     return a.first != b.first ? a.first < b.first : a.second.v < b.second.v;
                 });
                 std::vector<uint32_t> adjStart(n + 1, 0);
                 std::vector<AdjPacked> adj;
+                std::vector<SwimRec> swims;
                 adj.reserve(tw.adj.size());
                 for (const auto& pa : tw.adj)
                 {
                     const AdjRec& a = pa.second;
                     int off = a.lo(), len = 0;
-                    if (a.kind() == 0)
+                    if (a.kind() == LK_SWIM)
+                    {
+                        // its line and run in the tile's swim table, in link order
+                        if (swims.size() >= (1u << 19))
+                        {
+                            fprintf(stderr, "more than 524,288 swim runs in a tile\n");
+                            exit(1);
+                        }
+                        adj.push_back(AdjPacked::makeSwim(a.nb(), a.tileCode(), a.dir(), (uint32_t)swims.size()));
+                        adjStart[pa.first + 1]++;
+                        swims.push_back({ (uint16_t)a.swimLine(), (uint16_t)a.lo(), (uint16_t)a.swimHi(), (uint16_t)a.swimGap() });
+                        continue;
+                    }
+                    else if (a.kind() == LK_PORTAL)
                     {
                         const int start = (a.dir() == 0 || a.dir() == 2) ? tw.rz0[pa.first] : tw.rx0[pa.first];
                         off = a.lo() - start;
@@ -1315,16 +1567,18 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                     const uint32_t theirs = it->second.coarse[a.nb()];
                     if (code == 0 && theirs == mine)
                         continue;
-                    const std::pair<uint32_t, uint32_t> k2{ mine, theirs | (uint32_t)code << 24 };
+                    const bool swim = a.kind() == LK_SWIM;
+                    const std::pair<uint32_t, uint32_t> k2{ mine, theirs | (uint32_t)code << 24 | (uint32_t)(swim ? 1 : 0) << 27 };
                     CoarseLink cl2;
-                    cl2.w0 = theirs | (uint32_t)code << 24 | (uint32_t)a.dir() << 27 | (uint32_t)(a.kind() ? 1 : 0) << 29;
+                    cl2.w0 = theirs | (uint32_t)code << 24 | (uint32_t)a.dir() << 27 | (uint32_t)(a.kind() == LK_OFFMESH || a.kind() == LK_ONEWAY ? 1 : 0) << 29 |
+                             (uint32_t)(swim ? 1 : 0) << 30;
                     int line = 0, lo = 0, len = 0;
-                    if (a.kind() == 0)
+                    if (a.kind() == LK_PORTAL || swim)
                     {
                         const uint32_t p = pa.first;
-                        line = a.dir() == 0 ? tw.rx0[p] : a.dir() == 2 ? tw.rx1[p] + 1 : a.dir() == 3 ? tw.rz0[p] : tw.rz1[p] + 1;
+                        line = swim ? a.swimLine() : a.dir() == 0 ? tw.rx0[p] : a.dir() == 2 ? tw.rx1[p] + 1 : a.dir() == 3 ? tw.rz0[p] : tw.rz1[p] + 1;
                         lo = a.lo();
-                        len = a.hi() - a.lo();
+                        len = (swim ? a.swimHi() : a.hi()) - a.lo();
                     }
                     cl2.w1 = (uint32_t)line | (uint32_t)lo << 11 | (uint32_t)len << 22;
                     auto bt = cbest.find(k2);
@@ -1333,10 +1587,12 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                 }
                 std::vector<uint32_t> cadjStart(tw.nCoarse + 1, 0);
                 std::vector<CoarseLink> cadj;
+                long swimCoarse = 0;
                 for (const auto& c : cbest)
                 {
                     cadj.push_back(c.second);
                     cadjStart[c.first.first + 1]++;
+                    swimCoarse += (c.second.w0 >> 30) & 1;
                 }
                 for (uint32_t c = 0; c < tw.nCoarse; ++c)
                     cadjStart[c + 1] += cadjStart[c];
@@ -1405,6 +1661,25 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                 blob.insert(blob.end(), (const uint8_t*)pieceComp2.data(), (const uint8_t*)(pieceComp2.data() + pieceComp2.size()));
                 while (blob.size() & 3)
                     blob.push_back(0);
+                th2.exits3Off = (uint32_t)blob.size();
+                blob.insert(blob.end(), (const uint8_t*)exitPairs3.data(), (const uint8_t*)(exitPairs3.data() + exitPairs3.size()));
+                th2.exits4Off = (uint32_t)blob.size();
+                blob.insert(blob.end(), (const uint8_t*)exitPairs4.data(), (const uint8_t*)(exitPairs4.data() + exitPairs4.size()));
+                th2.nComps3 = (uint32_t)comps3.size();
+                th2.comps3Off = (uint32_t)blob.size();
+                blob.insert(blob.end(), (const uint8_t*)comps3.data(), (const uint8_t*)(comps3.data() + comps3.size()));
+                th2.nComps4 = (uint32_t)comps4.size();
+                th2.comps4Off = (uint32_t)blob.size();
+                blob.insert(blob.end(), (const uint8_t*)comps4.data(), (const uint8_t*)(comps4.data() + comps4.size()));
+                th2.pieceComp3Off = (uint32_t)blob.size();
+                blob.insert(blob.end(), (const uint8_t*)pieceComp3.data(), (const uint8_t*)(pieceComp3.data() + pieceComp3.size()));
+                th2.pieceComp4Off = (uint32_t)blob.size();
+                blob.insert(blob.end(), (const uint8_t*)pieceComp4.data(), (const uint8_t*)(pieceComp4.data() + pieceComp4.size()));
+                while (blob.size() & 7)
+                    blob.push_back(0);
+                th2.nSwim = (uint32_t)swims.size();
+                th2.swimOff = (uint32_t)blob.size();
+                blob.insert(blob.end(), (const uint8_t*)swims.data(), (const uint8_t*)(swims.data() + swims.size()));
                 for (int q = 0; q < 8; ++q)
                     blob.push_back(0);
                 th2.blobSize = (uint32_t)blob.size();
@@ -1441,8 +1716,11 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                 T.adj += adj.size();
                 T.pieceBytes += n * (sizeof(PieceRec) + 4) + 4;
                 T.adjBytes += adj.size() * sizeof(AdjPacked);
-                T.compBytes += comps.size() * 4 + comps2.size() * 4 + n * 2 + exitPairs2.size() * 4;
+                T.compBytes += comps.size() * 4 + comps2.size() * 4 + n * 2 + exitPairs2.size() * 4 + comps3.size() * 4 + comps4.size() * 4 + n * 4 +
+                               exitPairs3.size() * 4 + exitPairs4.size() * 4;
+                T.swimCoarse += swimCoarse;
                 T.offBytes += otab.size() * sizeof(OffRec);
+                T.swimBytes += swims.size() * sizeof(SwimRec);
                 T.coarseBytes += tw.crec.size() * sizeof(CoarseRec) + cadjStart.size() * 4 + cadj.size() * sizeof(CoarseLink) + tw.coarse.size() * 2;
                 T.coarse += tw.nCoarse;
                 T.entryBytes += blockTableBytes(th2.nBlocks);
@@ -1594,7 +1872,39 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                                 st.verifyPortalErrors++;
                         }
                     }
-                    tileErrors[wi] = st.verifyErrors + st.verifyPieceErrors + st.verifyPortalErrors;
+                    // ngswim: its swim runs inside the tile: every cell pair of the run a swim pair of the stage
+                    for (uint32_t p = 0; p < tp->h.nPieces; ++p)
+                    {
+                        const PieceRec& pr = tp->pieces[p];
+                        for (uint32_t q = tp->adjStart[p]; q < tp->adjStart[p + 1]; ++q)
+                        {
+                            const AdjPacked a = tp->adj[q];
+                            if (a.kind() != LK_SWIM || a.tileCode() != 0)
+                                continue;
+                            const SwimRec& sr = tp->swim[a.swimIndex()];
+                            st.verifySwims++;
+                            bool sok = true;
+                            for (int along = sr.lo; along <= sr.hi && sok; ++along)
+                            {
+                                const int dir = a.dir();
+                                // the cell next to the line on this piece's side, and the cell gap cells beyond it
+                                int i, j;
+                                if (dir == 0) { i = sr.line; j = along; }
+                                else if (dir == 2) { i = sr.line - 1; j = along; }
+                                else if (dir == 3) { i = along; j = sr.line; }
+                                else { i = along; j = sr.line - 1; }
+                                const int ni = i + dirX(dir) * sr.gap, nj = j + dirZ(dir) * sr.gap;
+                                const int k = levelOf(i, j, p), nk = (ni >= 0 && nj >= 0 && ni < TILE_CELLS && nj < TILE_CELLS) ? levelOf(ni, nj, a.nb()) : -1;
+                                bool found = false;
+                                if (k >= 0 && nk >= 0)
+                                    forSwims(o, i, j, (uint32_t)k, dir, [&](int kb, int gap) { found = found || (kb == nk && gap == sr.gap); });
+                                sok = found;
+                            }
+                            if (!sok)
+                                st.verifySwimErrors++;
+                        }
+                    }
+                    tileErrors[wi] = st.verifyErrors + st.verifyPieceErrors + st.verifyPortalErrors + st.verifySwimErrors;
                     std::lock_guard<std::mutex> lg(sm);
                     T.verifyLevels += st.verifyLevels;
                     T.verifyErrors += st.verifyErrors;
@@ -1602,6 +1912,8 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                     T.verifyPieceErrors += st.verifyPieceErrors;
                     T.verifyPortals += st.verifyPortals;
                     T.verifyPortalErrors += st.verifyPortalErrors;
+                    T.verifySwims += st.verifySwims;
+                    T.verifySwimErrors += st.verifySwimErrors;
                     T.maxHeightErr = std::max(T.maxHeightErr, st.maxHeightErr);
                 }
             });
@@ -1653,6 +1965,8 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
         ih.pieces = (uint64_t)T.pieces;
         ih.components = ncomp;
         ih.components2 = ncomp2;
+        ih.components3 = ncomp3;
+        ih.components4 = ncomp4;
         ih.offMeshLines = (uint32_t)E.offs.size();
         ih.offMeshLinks = (uint32_t)T.offLinks;
         const std::string ip = E.outDir + "/" + E.name + ".ngm";
@@ -1683,9 +1997,11 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
         fprintf(o, "coarse nodes %ld, %ld bytes (in the total)\n", T.coarse, T.coarseBytes);
         fprintf(o, "off-mesh links %ld (offmesh.txt lines and spawn exits; %ld not placed)\n", T.offLinks, T.offMissing);
         fprintf(o, "cross-tile links agree %ld mine-only %ld theirs-only %ld no-level %ld\n", T.xAgree, T.xMineOnly, T.xTheirsOnly, T.xNoLevel);
-        fprintf(o, "verify levels %ld errors %ld max height error %.4f; pieces %ld errors %ld; portals %ld errors %ld; tiles written %zu failed %ld\n",
+        fprintf(o, "swim pairs %ld (inside tiles; %ld across more than one cell; %ld such left out across a tile edge), swim runs %ld (%ld bytes), cross-tile swim pairs agree %ld not agreed %ld, swim coarse links %ld, swimmers' components %u (without steep %u)\n",
+                T.swimPairs, T.swimGapPairs, T.swimEdgeGaps, T.swimRuns, T.swimBytes, T.xSwimAgree, T.xSwimMiss, T.swimCoarse, ncomp3, ncomp4);
+        fprintf(o, "verify levels %ld errors %ld max height error %.4f; pieces %ld errors %ld; portals %ld errors %ld; swim runs %ld errors %ld; tiles written %zu failed %ld\n",
                 T.verifyLevels, T.verifyErrors, T.maxHeightErr, T.verifyPieces, T.verifyPieceErrors, T.verifyPortals, T.verifyPortalErrors,
-                index.size(), failed);
+                T.verifySwims, T.verifySwimErrors, index.size(), failed);
     }
     if (sf)
         fclose(sf);
@@ -1710,7 +2026,7 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
     R.tiles = (long)list.size();
     R.written = (long)index.size();
     R.failed = failed;
-    R.verifyErrors = T.verifyErrors + T.verifyPieceErrors + T.verifyPortalErrors;
+    R.verifyErrors = T.verifyErrors + T.verifyPieceErrors + T.verifyPortalErrors + T.verifySwimErrors;
     R.borderIssues = (long)E.borders.size();
     R.bytes = T.fileBytes;
     R.offMeshLines = (long)E.offs.size();

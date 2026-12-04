@@ -3,6 +3,7 @@
 // encoder), and the server's terrain heights read from the .map files exactly as GridMap computes them (the encoder
 // derives most level heights from them, and the reader of a tile uses the same function).
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +57,14 @@ struct DExit
     float sA, sB;
 };
 
+// a swim link of the stage: level k of cell (dump index) to level kb of the cell gap cells away in direction dir
+// (Recast's; gap 1 is the neighbour cell)
+struct DSwim
+{
+    int32_t cell;
+    uint8_t k, dir, kb, gap;
+};
+
 // One tile's grid as the generator wrote it: w x w cells with the border ring; cell (i, j) is index i + j * w,
 // Recast x (world Y) = ox + i * cs, Recast z (world X) = oz + j * cs at its lower corner.
 struct Dump
@@ -65,6 +74,10 @@ struct Dump
     std::vector<uint32_t> start;  // w*w + 1
     std::vector<DLevel> levels;
     std::vector<DExit> exits;
+    // the swim links (both directions of each pair), sorted by cell, level and direction; swimStart[level index] is the
+    // first of the level's (size levels + 1)
+    std::vector<DSwim> swims;
+    std::vector<uint32_t> swimStart;
 
     bool read(const std::string& path)
     {
@@ -123,8 +136,29 @@ struct Dump
                 gzread(f, ss, sizeof(ss));
                 exits[k] = { cc[0], cc[1], ss[0], ss[1] };
             }
+            // the swim links (a stage written before them has none)
+            int32_t ns = 0;
+            if (gzread(f, &ns, 4) == 4 && ns > 0)
+            {
+                swims.resize(ns);
+                if (gzread(f, swims.data(), (unsigned)(sizeof(DSwim) * ns)) != (int)(sizeof(DSwim) * ns))
+                    ok = false;
+            }
         }
         gzclose(f);
+        for (const DSwim& x : swims)
+            if (x.cell < 0 || x.cell >= w * w || x.k >= count(x.cell) || x.dir > 3 || x.gap < 1)
+                ok = false;
+        if (!ok)
+            return false;
+        std::sort(swims.begin(), swims.end(), [](const DSwim& a, const DSwim& b) {
+            return a.cell != b.cell ? a.cell < b.cell : a.k != b.k ? a.k < b.k : a.dir != b.dir ? a.dir < b.dir : a.kb < b.kb;
+        });
+        swimStart.assign(levels.size() + 1, 0);
+        for (const DSwim& x : swims)
+            swimStart[start[x.cell] + x.k + 1]++;
+        for (size_t q = 0; q < levels.size(); ++q)
+            swimStart[q + 1] += swimStart[q];
         return ok;
     }
     uint32_t count(int c) const { return start[c + 1] - start[c]; }

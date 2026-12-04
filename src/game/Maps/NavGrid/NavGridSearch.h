@@ -78,7 +78,8 @@ struct Loc
     // a funnel corner lies on a portal: (GX, GZ, k) is the cell before it, where the walk arrives, and (dGX, dGZ, dk)
     // the linked cell beyond it, where the next walk starts; elsewhere both are the same
     int dGX = 0, dGZ = 0, dk = -1;
-    bool jump = false;   // the segment that ends here is an off-mesh link (no walk)
+    bool jump = false;   // the segment that ends here is an off-mesh link or a swim crossing (no walk)
+    bool swim = false;   // that jump is a swim crossing: the swimmer rises or sinks at its lower end
     bool ok() const { return k >= 0; }
     Loc depart() const
     {
@@ -265,6 +266,10 @@ public:
     {
         return flt.allowed(m->cellArea(gx, gz, k)) || (startExempt_ >= 0 && View::pieceKeyOf(m->cell(gx, gz), k) == startExempt_);
     }
+    // the filter includes NAV_WATER: a swimmer, who takes the swim links
+    bool swimOk() const { return (flt.include & NAV_WATER) != 0; }
+    // the component table of the filter: without steep levels when it excludes them, with the swim links for a swimmer
+    int compTab() const { return View::compTable((flt.exclude & NAV_STEEP_SLOPES) != 0, swimOk()); }
     bool overSearch() const { return workLimit > 0 && workNow() > workLimit; }
     bool overEmit() const { return workLimit > 0 && workNow() > workLimit + workLimit / 4; }
     // folds the blocks decoded so far into st.work
@@ -361,7 +366,7 @@ public:
                     {
                         if (!fAll && !f.allowed(m->area(c, k)))
                             continue;
-                        if (wantComp != NO_COMP && ((flt.exclude & NAV_STEEP_SLOPES) ? m->comp2(c, k) : m->comp(c, k)) != wantComp)
+                        if (wantComp != NO_COMP && m->comp(c, k, compTab()) != wantComp)
                             continue;
                         const float t = m->height(gx, gz, c, k);
                         if (fabsf(t - p.z) > zSearch)
@@ -392,7 +397,7 @@ public:
 
     // The level of component want nearest to p (3D) within NEAR_RADIUS across, at any height, that the filter allows;
     // blocks whose pieces hold no level of the component are skipped whole.
-    Loc nearestReachable(const V3& p, uint32_t want, bool second)
+    Loc nearestReachable(const V3& p, uint32_t want, int table)
     {
         Loc best;
         if (want == NO_COMP)
@@ -436,7 +441,7 @@ public:
                         continue;
                     const BlockEntry* be = t->entry((bx % BLOCKS) + (bz % BLOCKS) * BLOCKS);
                     st.work += W_SCAN;
-                    if (!be || !blockHolds(t, be, want, second, st.work))
+                    if (!be || !blockHolds(t, be, want, table, st.work))
                         continue;
                     for (int j = 0; j < BLOCK; ++j)
                         for (int i = 0; i < BLOCK; ++i)
@@ -451,7 +456,7 @@ public:
                             CellRef c = m->cell(gx, gz);
                             for (int k = 0; k < c.n; ++k)
                             {
-                                if ((second ? m->comp2(c, k) : m->comp(c, k)) != want)
+                                if (m->comp(c, k, table) != want)
                                     continue;
                                 if (!fAll && !flt.allowed(m->area(c, k)))
                                     continue;
@@ -477,10 +482,10 @@ public:
     }
 
     // a block holds a level of component want: one of its pieces is of it
-    static bool blockHolds(const TileB* t, const BlockEntry* be, uint32_t want, bool second, long& work)
+    static bool blockHolds(const TileB* t, const BlockEntry* be, uint32_t want, int table, long& work)
     {
         if (be->single())
-            return View::compOfPiece(t, be->ref, second) == want;
+            return View::compOfPiece(t, be->ref, table) == want;
         const uint8_t* L = t->lists + (be->ref & 0x7fffffff);
         uint16_t cnt;
         memcpy(&cnt, L, 2);
@@ -497,7 +502,7 @@ public:
             }
             else
                 memcpy(&id, L + 2 + 4 * i, 4);
-            if (id < t->h.nPieces && View::compOfPiece(t, id, second) == want)
+            if (id < t->h.nPieces && View::compOfPiece(t, id, table) == want)
                 return true;
         }
         return false;
@@ -695,7 +700,8 @@ public:
         int dir;             // direction of that crossing
         int ca[2], cb[2];    // the cells of this piece at the portal's two ends
         bool closed;
-        bool viaOff;         // entered by an off-mesh link from (oa) to (ob)
+        bool viaOff;         // entered by an off-mesh link or a swim run from (oa) to (ob)
+        bool viaSwim;        // entered by a swim run: the levels of oa and ob are found when the path uses it (-1 here)
         int oa[3], ob[3];    // GX, GZ, level
     };
     std::vector<PNode> pn;
@@ -810,6 +816,8 @@ public:
                     return;
                 if (l.kind == 1 && !useOffMesh)
                     return;
+                if (l.kind == LK_SWIM && !swimOk())
+                    return;
                 if (l.kind == 1)
                 {
                     // an off-mesh link: to its start, across, entered at its end
@@ -843,6 +851,7 @@ public:
                     N.f = g + hWeight * h;
                     N.parent = ci;
                     N.viaOff = true;
+                    N.viaSwim = false;
                     N.oa[0] = l.off->aGX; N.oa[1] = l.off->aGZ; N.oa[2] = l.off->ak;
                     N.ob[0] = l.off->bGX; N.ob[1] = l.off->bGZ; N.ob[2] = l.off->bk;
                     N.ca[0] = N.cb[0] = l.off->bGX;
@@ -879,7 +888,32 @@ public:
                 }
                 float px, pz;
                 portalPoint(pa, pb, cur.X, cur.Z, e.X, e.Z, px, pz);
-                const float g = cur.g + hypotf(px - cur.X, pz - cur.Z);
+                float g = cur.g + hypotf(px - cur.X, pz - cur.Z);
+                // a swim run: crossed between the cell before it and the cell across at the portal point, as an
+                // off-mesh link between the two cells' centres (the swimmer rises or sinks there); entered at the cell
+                // across
+                int sa[2] = { 0, 0 }, sb[2] = { 0, 0 };
+                if (l.kind == LK_SWIM)
+                {
+                    // the cell next to the line on this side, and the cell gap cells beyond it
+                    if (l.orient == 0)
+                    {
+                        sa[0] = (l.dir == 2) ? l.line - 1 : l.line;
+                        sa[1] = std::min(std::max((int)floorf(pz), l.lo), l.hi);
+                        sb[0] = sa[0] + dirX(l.dir) * l.gap;
+                        sb[1] = sa[1];
+                    }
+                    else
+                    {
+                        sa[1] = (l.dir == 1) ? l.line - 1 : l.line;
+                        sa[0] = std::min(std::max((int)floorf(px), l.lo), l.hi);
+                        sb[1] = sa[1] + dirZ(l.dir) * l.gap;
+                        sb[0] = sa[0];
+                    }
+                    px = sb[0] + 0.5f;
+                    pz = sb[1] + 0.5f;
+                    g = cur.g + hypotf(sa[0] + 0.5f - cur.X, sa[1] + 0.5f - cur.Z) + (float)l.gap;
+                }
                 const int64_t key = l.key;
                 int ni = known;
                 if (ni >= 0)
@@ -908,7 +942,15 @@ public:
                 const float h = hypotf(e.X - px, e.Z - pz);
                 N.f = g + hWeight * h;
                 N.parent = ci;
-                N.viaOff = false;
+                N.viaOff = l.kind == LK_SWIM;
+                N.viaSwim = l.kind == LK_SWIM;
+                if (N.viaSwim)
+                {
+                    N.oa[0] = sa[0]; N.oa[1] = sa[1]; N.oa[2] = -1;
+                    N.ob[0] = sb[0]; N.ob[1] = sb[1]; N.ob[2] = -1;
+                    ca[0] = cb[0] = sb[0];
+                    ca[1] = cb[1] = sb[1];
+                }
                 N.dir = l.dir;
                 N.pa[0] = pa[0]; N.pa[1] = pa[1];
                 N.pb[0] = pb[0]; N.pb[1] = pb[1];
@@ -999,7 +1041,9 @@ public:
                 float nx, nz;
                 if (l.kind == 1 && !useOffMesh)
                     return;
-                if (l.kind == 0)
+                if (l.kind == LK_SWIM && !swimOk())
+                    return;
+                if (l.kind == 0 || l.kind == LK_SWIM)
                 {
                     float pa[2], pb[2];
                     if (l.orient == 0)
@@ -1507,7 +1551,7 @@ public:
         {
             const float l = hypotf(corners[i].X - corners[i - 1].X, corners[i].Z - corners[i - 1].Z) * (float)CELL;
             total += l;
-            need += corners[i].jump ? 1 : std::max(1, (int)ceil(l / pointStep));
+            need += corners[i].jump ? (corners[i].swim ? 2 : 1) : std::max(1, (int)ceil(l / pointStep));
         }
         cornerLength = total;
         if (maxPoints > 0 && !cornersOnly && need > maxPoints)
@@ -1533,13 +1577,24 @@ public:
                 // an off-mesh link: its two ends, no walk
                 if (i == 1)
                     push(from.X, from.Z, m->height(from.GX, from.GZ, from.k));
-                if (maxPoints > 0 && (int)points.size() >= maxPoints)
+                if (maxPoints > 0 && (int)points.size() + (corners[i].swim ? 1 : 0) >= maxPoints)
                 {
                     cut = true;
                     st.pointsCut = true;
                     break;
                 }
-                push(corners[i].X, corners[i].Z, m->height(corners[i].GX, corners[i].GZ, corners[i].k));
+                const float hb = m->height(corners[i].GX, corners[i].GZ, corners[i].k);
+                if (corners[i].swim && fabsf(hb - m->height(from.GX, from.GZ, from.k)) >= 0.05f)
+                {
+                    // a swim crossing: rise at its start to the higher end's height, or cross at the start's height and
+                    // sink at its end, so the segment runs through the water above whatever lies between
+                    const float ha = m->height(from.GX, from.GZ, from.k);
+                    if (hb > ha)
+                        push(from.X, from.Z, hb);
+                    else
+                        push(corners[i].X, corners[i].Z, ha);
+                }
+                push(corners[i].X, corners[i].Z, hb);
                 if (maxLength > 0 && emitted >= maxLength)
                     cut = true;
                 continue;
@@ -1660,11 +1715,12 @@ public:
         kind = PK_NORMAL;
         bool nearSpot = false;
         CellRef csr = m->cell(s.GX, s.GZ);
-        // with a filter that excludes steep levels, the components without them
-        const bool noSteep = (flt.exclude & NAV_STEEP_SLOPES) != 0;
-        uint32_t cs = noSteep ? m->comp2(csr, s.k) : m->comp(csr, s.k);
+        // with a filter that excludes steep levels, the components without them; for a swimmer, the components with
+        // the swim links
+        const int table = compTab();
+        uint32_t cs = m->comp(csr, s.k, table);
         CellRef cer = m->cell(e.GX, e.GZ);
-        uint32_t ce = noSteep ? m->comp2(cer, e.k) : m->comp(cer, e.k);
+        uint32_t ce = m->comp(cer, e.k, table);
         // an end the filter excludes (located with the include flags only) is out of reach
         if (liveEnd && !fltAll && !flt.allowed(m->area(cer, e.k)))
             ce = NO_COMP;
@@ -1678,10 +1734,10 @@ public:
             const MapData& md = m->map;
             md.nodeLinks(startExempt_, [&](const NodeLink& l) {
                 st.work += W_LINK;
-                if ((l.kind == 1 && !useOffMesh) || !maskOk(md.pieceGroup(l.key)))
+                if ((l.kind == 1 && !useOffMesh) || (l.kind == LK_SWIM && !swimOk()) || !maskOk(md.pieceGroup(l.key)))
                     return;
                 const TileB* t = md.tileAt((int)(l.key >> 40) & 63, (int)(l.key >> 32) & 255);
-                const uint32_t c = t ? View::compOfPiece(t, (uint32_t)(l.key & 0xffffffff), noSteep) : NO_COMP;
+                const uint32_t c = t ? View::compOfPiece(t, (uint32_t)(l.key & 0xffffffff), table) : NO_COMP;
                 if (c != NO_COMP && std::find(startComps.begin(), startComps.end(), c) == startComps.end())
                     startComps.push_back(c);
             });
@@ -1689,7 +1745,7 @@ public:
         }
         bool reach = false;
         for (uint32_t c : startComps)
-            if (View::reaches(csr, c, ce, noSteep))
+            if (View::reaches(csr, c, ce, table))
             {
                 reach = true;
                 cs = c;
@@ -1711,7 +1767,7 @@ public:
                 if (!q.ok())
                 {
                     st.nearSearch = true;
-                    q = nearestReachable(to_, c, noSteep);
+                    q = nearestReachable(to_, c, table);
                     if (q.ok())
                     {
                         const V3 qp = pointOf(q);
@@ -1878,15 +1934,32 @@ public:
                 {
                     Loc a;
                     a.GX = N.oa[0]; a.GZ = N.oa[1]; a.k = N.oa[2];
+                    // a swim run: the levels of the two pieces in the cells it was crossed between
+                    if (N.viaSwim)
+                        a.k = levelOfPiece(a.GX, a.GZ, pn[path[i - 1]].key);
                     a.X = a.GX + 0.5f; a.Z = a.GZ + 0.5f;
+                    if (a.k < 0)
+                    {
+                        fok = false;
+                        break;
+                    }
                     fok = funnel(segStart, a, seg, part);
                     corners.insert(corners.end(), corners.empty() ? part.begin() : part.begin() + 1, part.end());
                     Loc b;
                     b.GX = N.ob[0]; b.GZ = N.ob[1]; b.k = N.ob[2];
+                    if (N.viaSwim)
+                        b.k = levelOfPiece(b.GX, b.GZ, N.key);
+                    if (b.k < 0)
+                    {
+                        fok = false;
+                        break;
+                    }
                     b.X = b.GX + 0.5f; b.Z = b.GZ + 0.5f;
                     b.jump = true;
+                    b.swim = N.viaSwim;
                     corners.push_back(b);
                     b.jump = false;
+                    b.swim = false;
                     segStart = b;
                     seg.clear();
                 }

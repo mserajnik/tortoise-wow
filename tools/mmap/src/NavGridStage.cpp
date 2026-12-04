@@ -270,7 +270,8 @@ namespace MMAP
         // The grid stage file DIR/stage/MMM/MMMYYXX.ngs, a gzip stream: header "NGS1" w border ox oz cs map x y nlevels,
         // a level count per cell (w*w bytes), per level its feet height t (float), an info byte (bits 0-3 the area,
         // NavMeshAreas, with the water classes of the navmesh; bit 4 terrain; bits 5-6 CnClass) and its four links
-        // (partner index or 0xff), then the spawn exits (count, then cellA cellB sA sB each).
+        // (partner index or 0xff), then the spawn exits (count, then cellA cellB sA sB each) and the swim links
+        // (count, then CnSwim each).
         char stageName[64];
         snprintf(stageName, sizeof(stageName), "/stage/%03u/%03u%02u%02u.ngs", mapID, mapID, tileY, tileX);
         const std::string stagePath = gNavGridDir + stageName;
@@ -354,8 +355,32 @@ namespace MMAP
                 gzWriteAll(df, cc2, sizeof(cc2), 1);
                 gzWriteAll(df, ss, sizeof(ss), 1);
             }
+            // the swim links (count, then cell, level, direction, partner level and a pad byte each), from the water
+            // surfaces of the liquid heightfield (the water class only: water and ocean; the swimmer's depth is the
+            // server's IsSwimmable radius, 1.5 yd)
+            std::vector<MMAP::CnSwim> swims;
+            {
+                std::vector<uint32> lstart((size_t)w * w + 1, 0);
+                std::vector<float> ltop;
+                for (int c = 0; c < w * w; ++c)
+                {
+                    lstart[c] = (uint32)ltop.size();
+                    const size_t first = ltop.size();
+                    for (const rcSpan* ls = liquids->spans[c]; ls; ls = ls->next)
+                        if (ls->area == AREA_WATER)
+                            ltop.push_back(wc.bmin[1] + ls->smax * wc.ch);
+                    std::sort(ltop.begin() + first, ltop.end());
+                }
+                lstart[(size_t)w * w] = (uint32)ltop.size();
+                cnGrid.swimLinks(world, lstart, ltop, 1.5f, swims, st);
+            }
+            const int32 nsw = (int32)swims.size();
+            gzWriteAll(df, &nsw, sizeof(nsw), 1);
+            if (nsw)
+                gzWriteAll(df, swims.data(), sizeof(MMAP::CnSwim), swims.size());
             const int prc = gzclose(df);
-            printf("%s STAGE levels %zu water %ld exits %d rc %d\n", tileString, cnGrid.levels.size(), nWater, ne, prc);
+            printf("%s STAGE levels %zu water %ld exits %d swim %d (tried %ld, exits %ld, across cells %ld, %.1f s) rc %d\n", tileString,
+                   cnGrid.levels.size(), nWater, ne, nsw / 2, st.swimTried, st.swimExits, st.swimGaps, st.secSwim, prc);
         }
         rcFreeHeightField(liquids);
     }
