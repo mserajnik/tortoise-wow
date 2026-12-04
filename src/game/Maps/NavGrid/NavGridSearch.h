@@ -93,7 +93,8 @@ struct Loc
     }
 };
 
-// a hash table keyed by int64 whose clear is O(1) (generation stamps)
+// a hash table keyed by int64 whose clear is O(1) (generation stamps); it doubles when half full, so a search's table
+// stays as small as its nodes need
 struct StampMap
 {
     std::vector<int64_t> keys;
@@ -101,8 +102,10 @@ struct StampMap
     std::vector<uint32_t> stamp;
     uint32_t gen = 0;
     int shift = 0;
+    size_t count = 0;
     void reset(size_t minSize)
     {
+        count = 0;
         if (keys.size() < minSize)
         {
             size_t n = 1;
@@ -134,6 +137,9 @@ struct StampMap
     }
     void put(int64_t key, int v)
     {
+        if ((count + 1) * 2 > keys.size())
+            grow();
+        ++count;
         const size_t mask = keys.size() - 1;
         size_t h = slot(key);
         while (stamp[h] == gen)
@@ -141,6 +147,36 @@ struct StampMap
         stamp[h] = gen;
         keys[h] = key;
         vals[h] = v;
+    }
+    void grow()
+    {
+        std::vector<int64_t> k0;
+        std::vector<int> v0;
+        for (size_t h = 0; h < keys.size(); ++h)
+            if (stamp[h] == gen)
+            {
+                k0.push_back(keys[h]);
+                v0.push_back(vals[h]);
+            }
+        const size_t n = std::max<size_t>(keys.size() * 2, 16);
+        keys.assign(n, 0);
+        vals.assign(n, -1);
+        stamp.assign(n, 0);
+        gen = 1;
+        int b = 0;
+        while ((1ull << b) < n)
+            ++b;
+        shift = 64 - b;
+        const size_t mask = n - 1;
+        for (size_t i = 0; i < k0.size(); ++i)
+        {
+            size_t h = slot(k0[i]);
+            while (stamp[h] == gen)
+                h = (h + 1) & mask;
+            stamp[h] = gen;
+            keys[h] = k0[i];
+            vals[h] = v0[i];
+        }
     }
 };
 
@@ -156,6 +192,20 @@ public:
 
     View* m = nullptr;
     Filter flt;
+    // the filter's verdict (Filter::maskAny) for every set of piece groups, computed once per filter
+    uint8_t maskTab_[128] = {};
+    uint32_t maskTabFor_ = 0xffffffffu;
+    bool maskOk(uint8_t mask)
+    {
+        const uint32_t f = (uint32_t)flt.include << 16 | flt.exclude;
+        if (f != maskTabFor_)
+        {
+            for (int i = 0; i < 128; ++i)
+                maskTab_[i] = flt.maskAny((uint8_t)i);
+            maskTabFor_ = f;
+        }
+        return maskTab_[mask & 127];
+    }
     Limits lim;
     float pointStep = 4.0f;       // yd between points along a segment
     // the query's options; prepare() keeps them
@@ -679,15 +729,19 @@ public:
         }
     }
 
-    static bool heapLess(const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; }
+    // the open lists' order (a min-heap on f); a function object, so the heap operations inline the comparison
+    struct HeapLess
+    {
+        bool operator()(const std::pair<float, int>& a, const std::pair<float, int>& b) const { return a.first > b.first; }
+    };
     void heapPush(float f, int i)
     {
         heap.push_back({ f, i });
-        std::push_heap(heap.begin(), heap.end(), heapLess);
+        std::push_heap(heap.begin(), heap.end(), HeapLess());
     }
     int heapPop()
     {
-        std::pop_heap(heap.begin(), heap.end(), heapLess);
+        std::pop_heap(heap.begin(), heap.end(), HeapLess());
         const int i = heap.back().second;
         heap.pop_back();
         return i;
@@ -704,7 +758,7 @@ public:
         }
         pn.clear();
         heap.clear();
-        pmap.reset((size_t)std::max(lim.pieces, limitNow) * 4);
+        pmap.reset(8192);
         const CellRef cs = m->cell(s.GX, s.GZ), ce = m->cell(e.GX, e.GZ);
         const int64_t ekey = View::pieceKeyOf(ce, e.k);
         // toward an intermediate coarse node (prefixLength): any of its pieces ends the search, aimed at its entry
@@ -746,7 +800,11 @@ public:
             md.nodeLinks(cur.key, [&](const NodeLink& l) {
                 st.work += W_LINK;
                 st.links++;
-                if (!fltAll && !flt.maskAny(md.pieceGroup(l.key)))
+                // a piece already expanded is never entered again: skip it before its lookups
+                const int known = pmap.find(l.key);
+                if (known >= 0 && pn[known].closed)
+                    return;
+                if (!fltAll && !maskOk(md.pieceGroup(l.key)))
                     return;
                 if (useAllowed && allowed.find(md.coarseOf(l.key)) < 0)
                     return;
@@ -757,7 +815,7 @@ public:
                     // an off-mesh link: to its start, across, entered at its end
                     const float ax = l.off->aGX + 0.5f, az = l.off->aGZ + 0.5f, bx = l.off->bGX + 0.5f, bz = l.off->bGZ + 0.5f;
                     const float g = cur.g + hypotf(ax - cur.X, az - cur.Z) + hypotf(bx - ax, bz - az);
-                    int ni = pmap.find(l.key);
+                    int ni = known;
                     if (ni >= 0)
                     {
                         if (pn[ni].closed || g >= pn[ni].g)
@@ -823,7 +881,7 @@ public:
                 portalPoint(pa, pb, cur.X, cur.Z, e.X, e.Z, px, pz);
                 const float g = cur.g + hypotf(px - cur.X, pz - cur.Z);
                 const int64_t key = l.key;
-                int ni = pmap.find(key);
+                int ni = known;
                 if (ni >= 0)
                 {
                     if (pn[ni].closed || g >= pn[ni].g)
@@ -891,7 +949,7 @@ public:
         cmapC.put(cs, 0);
         auto push = [&](float f, int i) {
             cheap.push_back({ f, i });
-            std::push_heap(cheap.begin(), cheap.end(), heapLess);
+            std::push_heap(cheap.begin(), cheap.end(), HeapLess());
         };
         push(hypotf(e.X - s.X, e.Z - s.Z), 0);
         int goal = -1;
@@ -900,7 +958,7 @@ public:
         const MapData& md = m->map;
         while (!cheap.empty())
         {
-            std::pop_heap(cheap.begin(), cheap.end(), heapLess);
+            std::pop_heap(cheap.begin(), cheap.end(), HeapLess());
             const int ci = cheap.back().second;
             cheap.pop_back();
             if (co[ci].closed)
@@ -931,8 +989,12 @@ public:
             md.coarseLinks(cur.key, [&](int64_t nk, const NodeLink& l) {
                 st.work += W_LINK;
                 st.links++;
+                // a node already expanded is never entered again: skip it before its lookups
+                const int known = cmapC.find(nk);
+                if (known >= 0 && co[known].closed)
+                    return;
                 const CoarseRec* r = md.coarseRec(nk);
-                if (!r || (!fltAll && !flt.maskAny(r->group)))
+                if (!r || (!fltAll && !maskOk(r->group)))
                     return;
                 float nx, nz;
                 if (l.kind == 1 && !useOffMesh)
@@ -960,7 +1022,7 @@ public:
                     nz = (float)(((nk >> 32) & 255) * TILE_CELLS + r->cz) + 0.5f;
                 }
                 const float g = cur.g + hypotf(nx - cur.X, nz - cur.Z);
-                int ni = cmapC.find(nk);
+                int ni = known;
                 if (ni >= 0)
                 {
                     if (co[ni].closed || g >= co[ni].g)
@@ -1616,7 +1678,7 @@ public:
             const MapData& md = m->map;
             md.nodeLinks(startExempt_, [&](const NodeLink& l) {
                 st.work += W_LINK;
-                if ((l.kind == 1 && !useOffMesh) || !flt.maskAny(md.pieceGroup(l.key)))
+                if ((l.kind == 1 && !useOffMesh) || !maskOk(md.pieceGroup(l.key)))
                     return;
                 const TileB* t = md.tileAt((int)(l.key >> 40) & 63, (int)(l.key >> 32) & 255);
                 const uint32_t c = t ? View::compOfPiece(t, (uint32_t)(l.key & 0xffffffff), noSteep) : NO_COMP;
