@@ -1916,8 +1916,10 @@ public:
     // ---------------------------------------------------------------- the memo of recent queries
     // A query's result is a function of the grid and of its inputs alone (the start, the end and every option), so a
     // query repeated with the same inputs gets the stored result of the first. memoSize slots per searcher, one slot per
-    // hash of the inputs; a result the work limit stopped is not stored, since the work counts the blocks decoded, which
-    // depend on the decode cache.
+    // hash of the inputs. A result the work limit stopped is stored too: where the limit stops depends a little on the
+    // decode cache (a decoded block counts as work), so a repeat may have stopped a few nodes earlier or later, but the
+    // stored result is one the search gives for these inputs, and searching again would cost the whole limit at every
+    // repeat (a bot that asks for an unreachable end again and again).
     int memoSize = 0;
     long memoHits = 0;
     struct MemoKey
@@ -1993,7 +1995,7 @@ public:
     // stores the query just searched (memoLookup computed its key)
     void memoStore(bool prepared)
     {
-        if (memoSize <= 0 || (int)memo.size() != memoSize || st.workLimited || st.workCut)
+        if (memoSize <= 0 || (int)memo.size() != memoSize)
             return;
         MemoSlot& sl = memo[memoSlot_];
         sl.used = true;

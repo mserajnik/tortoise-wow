@@ -258,7 +258,8 @@ Navigation.PlayerWorkLimit = 60000
 
 # Navigation.QueryMemo. Results of recent path searches each thread keeps, by the search's inputs (start, end,
 #     filter, limits and options): a search repeated with the same inputs takes the stored result, which is the result
-#     the search would give again, since the navigation grid does not change while the server runs. 0 = none.
+#     the search would give again, since the navigation grid does not change while the server runs (a search the work
+#     limit stopped may stop a little elsewhere when repeated, since a decoded block counts as work). 0 = none.
 #     A slot holds one path (up to 256 points, about 3 KB); the bots' searches all run in the world thread.
 #     Default: 1024
 
