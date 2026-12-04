@@ -803,7 +803,11 @@ public:
                 return ci;
             }
             const PNode cur = pn[ci];
+            const bool swim = swimOk();
             md.nodeLinks(cur.key, [&](const NodeLink& l) {
+                // a filter that does not swim skips the swim runs unread, so its search and its work are as without them
+                if (l.kind == LK_SWIM && !swim)
+                    return;
                 st.work += W_LINK;
                 st.links++;
                 // a piece already expanded is never entered again: skip it before its lookups
@@ -815,8 +819,6 @@ public:
                 if (useAllowed && allowed.find(md.coarseOf(l.key)) < 0)
                     return;
                 if (l.kind == 1 && !useOffMesh)
-                    return;
-                if (l.kind == LK_SWIM && !swimOk())
                     return;
                 if (l.kind == 1)
                 {
@@ -1029,6 +1031,8 @@ public:
             }
             const CoNode cur = co[ci];
             md.coarseLinks(cur.key, [&](int64_t nk, const NodeLink& l) {
+                if (l.kind == LK_SWIM && !swimOk())
+                    return;
                 st.work += W_LINK;
                 st.links++;
                 // a node already expanded is never entered again: skip it before its lookups
@@ -1040,8 +1044,6 @@ public:
                     return;
                 float nx, nz;
                 if (l.kind == 1 && !useOffMesh)
-                    return;
-                if (l.kind == LK_SWIM && !swimOk())
                     return;
                 if (l.kind == 0 || l.kind == LK_SWIM)
                 {
@@ -1133,7 +1135,9 @@ public:
         {
             if (allowed.find(co[i].key) < 0)
                 allowed.put(co[i].key, na++);
-            md.coarseLinks(co[i].key, [&](int64_t nk, const NodeLink&) {
+            md.coarseLinks(co[i].key, [&](int64_t nk, const NodeLink& l) {
+                if (l.kind == LK_SWIM && !swimOk())
+                    return;
                 st.work += W_LINK;
                 if (allowed.find(nk) < 0 && na < 1500)
                     allowed.put(nk, na++);
@@ -1733,8 +1737,10 @@ public:
             startComps.clear();
             const MapData& md = m->map;
             md.nodeLinks(startExempt_, [&](const NodeLink& l) {
+                if (l.kind == LK_SWIM && !swimOk())
+                    return;
                 st.work += W_LINK;
-                if ((l.kind == 1 && !useOffMesh) || (l.kind == LK_SWIM && !swimOk()) || !maskOk(md.pieceGroup(l.key)))
+                if ((l.kind == 1 && !useOffMesh) || !maskOk(md.pieceGroup(l.key)))
                     return;
                 const TileB* t = md.tileAt((int)(l.key >> 40) & 63, (int)(l.key >> 32) & 255);
                 const uint32_t c = t ? View::compOfPiece(t, (uint32_t)(l.key & 0xffffffff), table) : NO_COMP;

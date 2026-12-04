@@ -264,6 +264,10 @@ void PathInfo::BuildNavGridPath(Vector3 const& startPos, Vector3 const& endPos, 
         {
             search.lim.coarse = int(cap);
             search.lim.retry = 0;
+            // the search without the coarse corridor (where the corridor does not hold for the filter, as a creature that
+            // cannot swim meets at water the coarse level joins it through) may take 8,192 pieces: returns home round
+            // water need more than 4,096, and Detour completes them; the work limit bounds the query as before
+            search.lim.pieces = 8192;
             capped = true;
         }
         search.workLimit = long(sNavGridMgr.CreatureWorkLimit());
