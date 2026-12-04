@@ -247,7 +247,8 @@ Navigation.PlayerSearchLimit = 2048
 #     reads, a cell expansion 8, a cell walked or examined 1, a block decoded 40. A search step that reaches the limit
 #     stops there and the path ends incomplete toward the target; placing the points may use a quarter more. The
 #     creature limit covers creatures, pets and walk queries, the player limit players and bots; GM commands are not
-#     limited. 0 = no limit.
+#     limited. 0 = no limit. A player's or bot's coarse search takes at most half of its limit, so that the piece
+#     search toward the coarse node nearest the target keeps the rest.
 #     Default: 60000 for both (creatures: 1.12 times the most work a return home of 400 yd took whose path Detour also
 #     completes; players and bots: 1.18 times the most work a logged bot query took whose path Detour also completes,
 #     so every such path stays complete)
@@ -295,6 +296,13 @@ Navigation.DetourForModules = 0
 #     Default: 0
 
 Navigation.StatsInterval = 0
+
+# Navigation.SlowTickLog. With Navigation.StatsInterval on, a "W" line in navstats.log for every world update of at
+#     least this many ms: its start, its times, the path searches and walk queries the world thread made in it, and the
+#     units whose path searches took the most of it. For measurements only. 0 turns it off.
+#     Default: 0
+
+Navigation.SlowTickLog = 0
 
 # Collision.Models.Unload. Free model when no one uses it anymore.
 

@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <sys/resource.h>
+#include <vector>
 
 namespace NavStats
 {
@@ -35,6 +36,28 @@ std::map<std::string, Series> g_series;
 FILE* g_file = nullptr;
 uint32 g_intervalSeconds = 0;
 std::chrono::steady_clock::time_point g_lastFlush;
+
+uint32 g_slowTickMs = 0;
+
+// the world thread's queries in the current world update (the slow tick log); on only in the world thread between
+// WorldTickBegin and WorldTick
+struct TickUnit
+{
+    uint32 guid;
+    uint32 n;
+    uint64 ns;
+    uint64 maxNs;
+};
+struct TickCounters
+{
+    bool on = false;
+    std::chrono::system_clock::time_point start;
+    uint32 n[Q_MAX] = {};
+    uint64 ns[Q_MAX] = {};
+    uint64 maxNs[Q_MAX] = {};
+    std::vector<TickUnit> units;  // path searches per unit
+};
+thread_local TickCounters t_tick;
 
 char const* const g_queryNames[Q_MAX] = { "path.creature", "path.player", "path.reused", "walk.hit", "walk.random", "path.pet" };
 
@@ -82,10 +105,11 @@ uint64 StatusKb(char const* key)
 }
 }
 
-void Configure(uint32 intervalSeconds, std::string const& logsDir)
+void Configure(uint32 intervalSeconds, std::string const& logsDir, uint32 slowTickMs)
 {
     std::lock_guard<std::mutex> guard(g_lock);
     g_intervalSeconds = intervalSeconds;
+    g_slowTickMs = slowTickMs;
     if (intervalSeconds && !g_file)
         g_file = fopen((logsDir + "navstats.log").c_str(), "a");
     g_series.clear();
@@ -104,17 +128,73 @@ void MapTick(uint32 mapId, uint32 instanceId, uint64 workNs, uint64 waitNs)
         Add(base + ".wait", waitNs);
 }
 
-void WorldTick(uint32 diffMs, uint64 updateNs, uint64 mapSystemNs, uint64 hooksNs)
+void WorldTickBegin()
 {
-    std::lock_guard<std::mutex> guard(g_lock);
-    Add("world.diff", uint64(diffMs) * 1000000);
-    Add("world.update", updateNs);
-    Add("world.maps", mapSystemNs);
-    Add("world.hooks", hooksNs);
+    TickCounters& t = t_tick;
+    t.on = g_slowTickMs != 0;
+    if (!t.on)
+        return;
+    t.start = std::chrono::system_clock::now();
+    for (int q = 0; q < Q_MAX; ++q)
+        t.n[q] = 0, t.ns[q] = 0, t.maxNs[q] = 0;
+    t.units.clear();
 }
 
-void RecordQuery(Query query, uint64 ns)
+void WorldTick(uint32 diffMs, uint64 updateNs, uint64 mapSystemNs, uint64 hooksNs)
 {
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Add("world.diff", uint64(diffMs) * 1000000);
+        Add("world.update", updateNs);
+        Add("world.maps", mapSystemNs);
+        Add("world.hooks", hooksNs);
+    }
+    TickCounters& t = t_tick;
+    if (!t.on)
+        return;
+    t.on = false;
+    if (updateNs < uint64(g_slowTickMs) * 1000000 || !g_file)
+        return;
+    // W START_MS update maps hooks (us), per query kind n:us:max_us, the units with the most path search time
+    // guid:n:us:max_us
+    std::sort(t.units.begin(), t.units.end(), [](TickUnit const& a, TickUnit const& b) { return a.ns > b.ns; });
+    char line[1024];
+    int len = snprintf(line, sizeof(line), "W %lld update=%llu maps=%llu hooks=%llu",
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t.start.time_since_epoch()).count(),
+        (unsigned long long)(updateNs / 1000), (unsigned long long)(mapSystemNs / 1000), (unsigned long long)(hooksNs / 1000));
+    for (int q = 0; q < Q_MAX && len < (int)sizeof(line); ++q)
+        len += snprintf(line + len, sizeof(line) - len, " %s=%u:%llu:%llu", g_queryNames[q], t.n[q], (unsigned long long)(t.ns[q] / 1000),
+            (unsigned long long)(t.maxNs[q] / 1000));
+    if (len < (int)sizeof(line))
+        len += snprintf(line + len, sizeof(line) - len, " units=%zu top=", t.units.size());
+    for (size_t i = 0; i < t.units.size() && i < 5 && len < (int)sizeof(line); ++i)
+        len += snprintf(line + len, sizeof(line) - len, "%s%u:%u:%llu:%llu", i ? "," : "", t.units[i].guid, t.units[i].n,
+            (unsigned long long)(t.units[i].ns / 1000), (unsigned long long)(t.units[i].maxNs / 1000));
+    std::lock_guard<std::mutex> guard(g_lock);
+    fprintf(g_file, "%s\n", line);
+}
+
+void RecordQuery(Query query, uint64 ns, uint32 guid)
+{
+    TickCounters& t = t_tick;
+    if (t.on)
+    {
+        ++t.n[query];
+        t.ns[query] += ns;
+        t.maxNs[query] = std::max(t.maxNs[query], ns);
+        if (guid && (query == Q_PATH_PLAYER || query == Q_PATH_CREATURE || query == Q_PATH_PET))
+        {
+            auto it = std::find_if(t.units.begin(), t.units.end(), [guid](TickUnit const& u) { return u.guid == guid; });
+            if (it == t.units.end())
+                t.units.push_back({ guid, 1, ns, ns });
+            else
+            {
+                ++it->n;
+                it->ns += ns;
+                it->maxNs = std::max(it->maxNs, ns);
+            }
+        }
+    }
     std::lock_guard<std::mutex> guard(g_lock);
     Add(g_queryNames[query], ns);
 }

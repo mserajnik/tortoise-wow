@@ -812,12 +812,13 @@ void World::LoadConfigSettingsCommonPart(bool reload)
     setConfig(CONFIG_UINT32_NAVIGATION_PLAYER_LIMIT, "Navigation.PlayerSearchLimit", 2048);
     setConfig(CONFIG_BOOL_NAVIGATION_QUERY_LOG_INCOMPLETE, "Navigation.QueryLogIncomplete", false);
     setConfigMinMax(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL, "Navigation.StatsInterval", 0, 0, 3600);
+    setConfig(CONFIG_UINT32_NAVIGATION_SLOW_TICK_LOG, "Navigation.SlowTickLog", 0);
     std::string navLogsDir = sConfig.GetStringDefault("LogsDir", "");
     if (!navLogsDir.empty() && navLogsDir.back() != '/' && navLogsDir.back() != '\\')
         navLogsDir += '/';
     {
         std::string const& logsDir = navLogsDir;
-        NavStats::Configure(getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL), logsDir);
+        NavStats::Configure(getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL), logsDir, getConfig(CONFIG_UINT32_NAVIGATION_SLOW_TICK_LOG));
         if (getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL))
             sLog.outString("Navigation: timing counters every %u s in %snavstats.log.", getConfig(CONFIG_UINT32_NAVIGATION_STATS_INTERVAL), logsDir.c_str());
     }
@@ -2680,6 +2681,8 @@ void World::Update(uint32 diff)
     bool const navStats = NavStats::Enabled();
     auto const navStatsStart = navStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     uint64 navStatsMapsNs = 0;
+    if (navStats)
+        NavStats::WorldTickBegin();
 
     ///- Update the different timers
     for (auto& timer : m_timers)

@@ -178,6 +178,13 @@ public:
     // stands in for the end and the path ends there, incomplete, as Detour's partial path ends at its node nearest the
     // end (false: the piece searches toward the end follow, the whole one and the second, greedier one)
     bool coarsePartial = false;
+    // the second, greedier piece search also after the coarse search ran out of nodes (false: the end lies beyond the
+    // coarse search's reach, and the path ends at the piece nearest the end that the first piece search reached, as
+    // Detour's partial path ends at its node nearest the end)
+    bool coarseLimitRetry = true;
+    // the share of the work limit the coarse search may take (0: all of it); beyond it the coarse search stops as at
+    // its node limit, so the piece search toward its stand-in node keeps the rest
+    float coarseWorkShare = 0;
     float maxLength = 0;          // the path is cut after this length along the ground, yd (0: no limit)
     float stepLimit = 0;          // the wander step rule: the largest rise onto a model level, yd (0: off)
     // piece limit of the search toward an end in another component when nothing of the start's lies near it: Detour's
@@ -241,6 +248,8 @@ public:
         maxStep = 0;
         prefixLength = 0;
         coarsePartial = false;
+        coarseLimitRetry = true;
+        coarseWorkShare = 0;
         maxLength = 0;
         stepLimit = 0;
         unreachableLimit = 2048;
@@ -896,7 +905,7 @@ public:
             cheap.pop_back();
             if (co[ci].closed)
                 continue;
-            if (overSearch())
+            if (overSearch() || (coarseWorkShare > 0 && workLimit > 0 && workNow() > (long)(coarseWorkShare * workLimit)))
             {
                 st.workLimited = true;
                 st.coarseLimit = true;
@@ -1749,7 +1758,8 @@ public:
             }
             useAllowed = false;
         }
-        if (!found && st.pieceLimit && !st.unreachable && lim.retry > 0 && !st.coarseFound && !overSearch())
+        if (!found && st.pieceLimit && !st.unreachable && lim.retry > 0 && !st.coarseFound && (coarseLimitRetry || !st.coarseLimit) &&
+            !overSearch())
         {
             StepTimer tm(*this, T_PIECE);
             // the end is in the start's component, so a path exists: search again, greedier and further (the bound
@@ -1918,7 +1928,8 @@ public:
         uint8_t liveEnd, liveStart, useOffMesh, cornersOnly;
         int maxPoints, unreachableLimit, cellLimit, coarse, pieces, corridor, retry;
         float maxLength, stepLimit, pointStep, maxStep, prefixLength;
-        uint8_t coarsePartial;
+        uint8_t coarsePartial, coarseLimitRetry;
+        float coarseWorkShare;
         long workLimit;
     };
     struct MemoSlot
@@ -1952,6 +1963,8 @@ public:
         k.maxPoints = maxPoints; k.unreachableLimit = unreachableLimit; k.cellLimit = cellLimit;
         k.coarse = lim.coarse; k.pieces = lim.pieces; k.corridor = lim.corridor; k.retry = lim.retry;
         k.maxLength = maxLength; k.stepLimit = stepLimit; k.pointStep = pointStep; k.maxStep = maxStep; k.prefixLength = prefixLength; k.coarsePartial = coarsePartial;
+        k.coarseLimitRetry = coarseLimitRetry;
+        k.coarseWorkShare = coarseWorkShare;
         k.workLimit = workLimit;
         uint64_t h = 1469598103934665603ull;
         const uint8_t* b = (const uint8_t*)&k;
