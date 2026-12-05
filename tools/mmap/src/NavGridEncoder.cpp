@@ -42,6 +42,319 @@ struct TileId
     std::string path;
 };
 
+// The islands (NG 26), Recast's minimum region area for the grid. Recast drops every set of joined regions of fewer
+// than minRegionArea spans (900 on live's tiles) that does not reach its tile's border, and Detour then puts a unit
+// that stands there on the polygon below or beside it; the grid's tiny islands (the wall foot strips, crate and
+// barrel tops, lamp posts) instead caught units that stood next to them. An island here is a set of a tile's own
+// levels that the walk links, the swim links and the spawn exits join, with no link to or from any other level; one
+// of fewer than gIsl.minLevels levels leaves the grid unless it reaches into the border ring (it may go on in the
+// neighbour tile), a creature spawn stands on it (the level the search's locate picks for the spawn, with ties
+// within ISLAND_TIE) or an off-mesh line may end on it (a level within the line's radius across and 2 yd up or
+// down). Every place a walk can reach keeps its levels, as a walk reaches it over links.
+static const float ISLAND_TIE = 0.05f;
+static const int ISLAND_BUCKETS = 8;
+static const int gIslandBounds[ISLAND_BUCKETS] = { 1, 2, 4, 10, 30, 100, 300, 1 << 30 };  // lower bounds of the sizes
+struct IslandRules
+{
+    int minLevels = 0;
+    std::vector<std::array<float, 3>> spawns;
+    std::vector<std::array<float, 4>> offEnds;  // world x, y, z and the line's radius
+};
+static IslandRules gIsl;
+struct IslandStats
+{
+    std::atomic<long> dropped[ISLAND_BUCKETS] = {}, droppedLevels[ISLAND_BUCKETS] = {};
+    std::atomic<long> keptSpawn{ 0 }, keptSpawnLevels{ 0 }, keptOff{ 0 }, keptEdge{ 0 }, keptEdgeLevels{ 0 };
+    // the dropped levels by the gap to the highest level that stays below them in their cell (none, up to 0.5, 1.8, 5,
+    // more), and those whose cell keeps no level at all
+    std::atomic<long> below[5] = {}, emptyCells{ 0 };
+};
+static IslandStats gIslSt;
+
+static int islandBucket(long n)
+{
+    int b = 0;
+    while (b + 1 < ISLAND_BUCKETS && n >= gIslandBounds[b + 1])
+        ++b;
+    return b;
+}
+
+// Removes the islands of tile (tix, tiz) from its grid stage; count: add them to gIslSt (once per tile).
+static void dropIslands(Dump& d, int tix, int tiz, bool count)
+{
+    if (gIsl.minLevels <= 0)
+        return;
+    const int w = d.w, b = d.border;
+    const uint32_t nl = (uint32_t)d.levels.size();
+    auto ownCell = [&](int c) { return d.own(c % w, c / w); };
+    // per level: the union-find parent, and flags: 1 a creature spawn stands on it, 2 an off-mesh line may end on it,
+    // 4 it links into the border ring, 8 the level leaves the grid (at a root, 1 to 4 for the whole island)
+    std::vector<uint32_t> par(nl);
+    std::iota(par.begin(), par.end(), 0);
+    std::vector<uint8_t> flag(nl, 0);
+    auto find = [&](uint32_t x) {
+        while (par[x] != x)
+        {
+            par[x] = par[par[x]];
+            x = par[x];
+        }
+        return x;
+    };
+    // a link between level ka of cell ca and level kb of cell cb (kb < 0: a partner outside the stage)
+    auto link = [&](int ca, int64_t ka, int cb, int64_t kb) {
+        const bool oa = ka >= 0 && ownCell(ca), ob = kb >= 0 && ownCell(cb);
+        if (oa && ob)
+        {
+            const uint32_t ra = find((uint32_t)ka), rb = find((uint32_t)kb);
+            if (ra != rb)
+                par[std::max(ra, rb)] = std::min(ra, rb);
+        }
+        else if (oa)
+            flag[ka] |= 4;
+        else if (ob)
+            flag[kb] |= 4;
+    };
+    for (int c = 0; c < w * w; ++c)
+    {
+        const int i = c % w, j = c / w;
+        for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
+            for (int dir = 0; dir < 4; ++dir)
+            {
+                const uint8_t nk = d.levels[k].con[dir];
+                if (nk == 0xff)
+                    continue;
+                const int ni = i + dirX(dir), nj = j + dirZ(dir);
+                if (ni < 0 || nj < 0 || ni >= w || nj >= w || nk >= d.count(ni + nj * w))
+                    link(c, k, -1, -1);
+                else
+                    link(c, k, ni + nj * w, d.start[ni + nj * w] + nk);
+            }
+    }
+    for (const DSwim& x : d.swims)
+    {
+        const int ni = x.cell % w + dirX(x.dir) * x.gap, nj = x.cell / w + dirZ(x.dir) * x.gap;
+        const int64_t ka = d.start[x.cell] + x.k;
+        if (ni < 0 || nj < 0 || ni >= w || nj >= w || x.kb >= d.count(ni + nj * w))
+            link(x.cell, ka, -1, -1);
+        else
+            link(x.cell, ka, ni + nj * w, d.start[ni + nj * w] + x.kb);
+    }
+    // the spawn exits (one-way moves out of a spawn area): their levels as pass A matches them
+    for (const DExit& x : d.exits)
+    {
+        auto lvl = [&](int cell, float s) -> int64_t {
+            if (cell < 0 || cell >= w * w)
+                return -1;
+            int64_t best = -1;
+            float bd = 0.6f;
+            for (uint32_t k = d.start[cell]; k < d.start[cell + 1]; ++k)
+                if (fabsf(d.levels[k].t - s) < bd)
+                {
+                    bd = fabsf(d.levels[k].t - s);
+                    best = k;
+                }
+            return best;
+        };
+        const int64_t ka = lvl(x.cellA, x.sA), kb = lvl(x.cellB, x.sB);
+        if (ka >= 0)
+            link(x.cellA, ka, kb >= 0 ? x.cellB : -1, kb);
+        else if (kb >= 0)
+            link(x.cellB, kb, -1, -1);
+    }
+    // the dump's cell coordinates of a world position: (X, Z) in cells, with the fraction
+    const double gx0 = (double)(tix + 32) * TILE_CELLS - b, gz0 = (double)(tiz + 32) * TILE_CELLS - b;
+    const int R = (int)ceil(5.0 / CELL);
+    std::vector<std::pair<float, uint32_t>> cand;
+    for (const auto& p : gIsl.spawns)
+    {
+        const double X = p[1] / CELL + 64000 - gx0, Z = p[0] / CELL + 64000 - gz0;
+        if (X < -R || Z < -R || X > w + R || Z > w + R)
+            continue;
+        const int cx = (int)floor(X), cz = (int)floor(Z);
+        // the search's locate: the level nearest in 3D within 5 yd across and 10 yd up or down
+        float bd = 1e30f;
+        cand.clear();
+        for (int dz = -R; dz <= R; ++dz)
+            for (int dx = -R; dx <= R; ++dx)
+            {
+                const int i = cx + dx, j = cz + dz;
+                if (i < 0 || j < 0 || i >= w || j >= w)
+                    continue;
+                const double qx = std::min(std::max(X, (double)i), i + 1.0), qz = std::min(std::max(Z, (double)j), j + 1.0);
+                const float across = (float)(hypot(qx - X, qz - Z) * CELL);
+                if (across > 5.0f || across > bd + ISLAND_TIE)
+                    continue;
+                for (uint32_t k = d.start[i + j * w]; k < d.start[i + j * w + 1]; ++k)
+                {
+                    const DLevel& L = d.levels[k];
+                    if (!navFlags(L.area()) || fabsf(L.t - p[2]) > 10.0f)
+                        continue;
+                    const float dist = sqrtf(across * across + (L.t - p[2]) * (L.t - p[2]));
+                    if (dist <= bd + ISLAND_TIE)
+                    {
+                        bd = std::min(bd, dist);
+                        if (d.own(i, j))
+                            cand.push_back({ dist, k });
+                    }
+                }
+            }
+        for (const auto& q : cand)
+            if (q.first <= bd + ISLAND_TIE)
+                flag[q.second] |= 1;
+    }
+    for (const auto& p : gIsl.offEnds)
+    {
+        const double X = p[1] / CELL + 64000 - gx0, Z = p[0] / CELL + 64000 - gz0;
+        const int Rr = (int)ceil(p[3] / CELL) + 1;
+        if (X < -Rr || Z < -Rr || X > w + Rr || Z > w + Rr)
+            continue;
+        const int cx = (int)floor(X), cz = (int)floor(Z);
+        for (int dz = -Rr; dz <= Rr; ++dz)
+            for (int dx = -Rr; dx <= Rr; ++dx)
+            {
+                const int i = cx + dx, j = cz + dz;
+                if (i < 0 || j < 0 || i >= w || j >= w || !d.own(i, j) || hypot(i + 0.5 - X, j + 0.5 - Z) * CELL > p[3] + CELL)
+                    continue;
+                for (uint32_t k = d.start[i + j * w]; k < d.start[i + j * w + 1]; ++k)
+                    if (fabsf(d.levels[k].t - p[2]) <= 2.0f)
+                        flag[k] |= 2;
+            }
+    }
+    // the islands' sizes and reasons to stay, at their roots; par holds each own level's root from here on, and the
+    // size sits in the root's entry of size
+    std::vector<uint32_t> size(nl, 0);
+    for (int c = 0; c < w * w; ++c)
+        if (ownCell(c))
+            for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
+            {
+                const uint32_t r = find(k);
+                par[k] = r;
+                ++size[r];
+                flag[r] |= flag[k] & 7;
+            }
+    long nd = 0;
+    for (int c = 0; c < w * w; ++c)
+        if (ownCell(c))
+            for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
+            {
+                const uint32_t r = par[k];
+                if (size[r] >= (uint32_t)gIsl.minLevels)
+                    continue;
+                const uint8_t keep = flag[r] & 7;
+                if (!keep)
+                {
+                    flag[k] |= 8;
+                    ++nd;
+                }
+                if (count && r == k)
+                {
+                    const int bk = islandBucket(size[r]);
+                    if (!keep)
+                    {
+                        gIslSt.dropped[bk]++;
+                        gIslSt.droppedLevels[bk] += size[r];
+                    }
+                    else if (keep & 1)
+                    {
+                        gIslSt.keptSpawn++;
+                        gIslSt.keptSpawnLevels += size[r];
+                    }
+                    else if (keep & 2)
+                        gIslSt.keptOff++;
+                    else
+                    {
+                        gIslSt.keptEdge++;
+                        gIslSt.keptEdgeLevels += size[r];
+                    }
+                }
+            }
+    std::vector<uint32_t>().swap(size);
+    std::vector<uint32_t>().swap(par);
+    if (!nd)
+        return;
+    if (count)
+        for (int c = 0; c < w * w; ++c)
+        {
+            bool any = false, keepsOne = false;
+            float lastKept = NAN;
+            for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
+            {
+                // levels ascend by height within a cell
+                if (!(flag[k] & 8))
+                {
+                    keepsOne = true;
+                    lastKept = d.levels[k].t;
+                    continue;
+                }
+                any = true;
+                const float gap = d.levels[k].t - lastKept;
+                gIslSt.below[std::isnan(lastKept) ? 0 : gap <= 0.5f ? 1 : gap <= 1.8f ? 2 : gap <= 5.0f ? 3 : 4]++;
+            }
+            if (any && !keepsOne)
+                gIslSt.emptyCells++;
+        }
+    // the grid without the dropped levels: each level's slot in its cell after the drop, the links' partner slots and
+    // the swim links renumbered, then the levels compacted in place
+    std::vector<uint8_t> slot(nl, 0xff);
+    for (int c = 0; c < w * w; ++c)
+    {
+        uint8_t sl = 0;
+        for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
+            if (!(flag[k] & 8))
+                slot[k] = sl++;
+    }
+    for (int c = 0; c < w * w; ++c)
+    {
+        const int i = c % w, j = c / w;
+        for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
+            for (int dir = 0; dir < 4; ++dir)
+            {
+                uint8_t& nk = d.levels[k].con[dir];
+                if (nk == 0xff)
+                    continue;
+                const int ni = i + dirX(dir), nj = j + dirZ(dir);
+                if (ni < 0 || nj < 0 || ni >= w || nj >= w || nk >= d.count(ni + nj * w))
+                    continue;
+                nk = slot[d.start[ni + nj * w] + nk];
+            }
+    }
+    size_t ns = 0;
+    for (size_t q = 0; q < d.swims.size(); ++q)
+    {
+        DSwim x = d.swims[q];
+        const uint32_t ka = d.start[x.cell] + x.k;
+        if (flag[ka] & 8)
+            continue;
+        const int ni = x.cell % w + dirX(x.dir) * x.gap, nj = x.cell / w + dirZ(x.dir) * x.gap;
+        if (ni >= 0 && nj >= 0 && ni < w && nj < w && x.kb < d.count(ni + nj * w))
+        {
+            const uint32_t kb = d.start[ni + nj * w] + x.kb;
+            if (flag[kb] & 8)
+                continue;
+            x.kb = slot[kb];
+        }
+        x.k = slot[ka];
+        d.swims[ns++] = x;
+    }
+    d.swims.resize(ns);
+    uint32_t m = 0;
+    for (int c = 0; c < w * w; ++c)
+    {
+        const uint32_t s0 = d.start[c], s1 = d.start[c + 1];
+        d.start[c] = m;
+        for (uint32_t k = s0; k < s1; ++k)
+            if (!(flag[k] & 8))
+                d.levels[m++] = d.levels[k];
+    }
+    d.start[w * w] = m;
+    d.levels.resize(m);
+    d.swimStart.assign(d.levels.size() + 1, 0);
+    for (const DSwim& x : d.swims)
+        d.swimStart[d.start[x.cell] + x.k + 1]++;
+    for (size_t q = 0; q < d.levels.size(); ++q)
+        d.swimStart[q + 1] += d.swimStart[q];
+}
+
 // the area as stored: a level a model carries keeps its model area (ground 2, steep 4), so the data tells terrain
 // from models (the wander step rule the owner may want needs it)
 static uint8_t storedArea(const DLevel& L)
@@ -236,6 +549,7 @@ struct Encoder
         Dump d;
         if (!d.read(id.path))
             return;
+        dropIslands(d, id.tix, id.tiz, true);
         prepareStage(d);
         OwnView o(d);
         std::vector<int32_t> piece;
@@ -354,6 +668,7 @@ struct Encoder
         Dump d;
         if (!d.read(id.path))
             return;
+        dropIslands(d, id.tix, id.tiz, false);
         prepareStage(d);
         OwnView o(d);
         Stats st;
@@ -1104,7 +1419,24 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
         }
         fclose(f);
     }
-    printf("map %03d: %zu tiles, %zu off-mesh lines\n", E.map, list.size(), E.offs.size());
+    // the islands' rules (NG 26): none on a transport model's grid
+    gIsl = IslandRules();
+    gIsl.minLevels = P.model ? 0 : P.minIsland;
+    if (P.spawns)
+        gIsl.spawns = *P.spawns;
+    for (const OffLine& l : E.offs)
+    {
+        gIsl.offEnds.push_back({ l.a[0], l.a[1], l.a[2], l.r });
+        gIsl.offEnds.push_back({ l.b[0], l.b[1], l.b[2], l.r });
+    }
+    for (int k = 0; k < ISLAND_BUCKETS; ++k)
+        gIslSt.dropped[k] = gIslSt.droppedLevels[k] = 0;
+    gIslSt.keptSpawn = gIslSt.keptSpawnLevels = gIslSt.keptOff = gIslSt.keptEdge = gIslSt.keptEdgeLevels = 0;
+    for (int k = 0; k < 5; ++k)
+        gIslSt.below[k] = 0;
+    gIslSt.emptyCells = 0;
+    printf("map %03d: %zu tiles, %zu off-mesh lines, islands under %d levels leave the grid (%zu creature spawns)\n", E.map, list.size(),
+           E.offs.size(), gIsl.minLevels, gIsl.spawns.size());
     auto par = [&](auto&& fn) {
         std::atomic<size_t> next(0);
         std::vector<std::thread> th;
@@ -1773,6 +2105,7 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                         tileErrors[wi] = 1;
                         continue;
                     }
+                    dropIslands(d, tix, tiz, false);
                     prepareStage(d);
                     OwnView o(d);
                     std::vector<int32_t> piece;
@@ -1999,6 +2332,23 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
         fprintf(o, "cross-tile links agree %ld mine-only %ld theirs-only %ld no-level %ld\n", T.xAgree, T.xMineOnly, T.xTheirsOnly, T.xNoLevel);
         fprintf(o, "swim pairs %ld (inside tiles; %ld across more than one cell; %ld such left out across a tile edge), swim runs %ld (%ld bytes), cross-tile swim pairs agree %ld not agreed %ld, swim coarse links %ld, swimmers' components %u (without steep %u)\n",
                 T.swimPairs, T.swimGapPairs, T.swimEdgeGaps, T.swimRuns, T.swimBytes, T.xSwimAgree, T.xSwimMiss, T.swimCoarse, ncomp3, ncomp4);
+        if (gIsl.minLevels > 0)
+        {
+            long n = 0, nl = 0;
+            fprintf(o, "islands under %d levels dropped by size (levels):", gIsl.minLevels);
+            for (int k = 0; k < ISLAND_BUCKETS; ++k)
+            {
+                if (gIslandBounds[k] >= gIsl.minLevels)
+                    break;
+                fprintf(o, " %d+ %ld (%ld)", gIslandBounds[k], gIslSt.dropped[k].load(), gIslSt.droppedLevels[k].load());
+                n += gIslSt.dropped[k];
+                nl += gIslSt.droppedLevels[k];
+            }
+            fprintf(o, "; total %ld (%ld levels); kept for a creature spawn %ld (%ld levels), for an off-mesh line %ld, reaching into the border ring %ld (%ld levels)\n",
+                    n, nl, gIslSt.keptSpawn.load(), gIslSt.keptSpawnLevels.load(), gIslSt.keptOff.load(), gIslSt.keptEdge.load(), gIslSt.keptEdgeLevels.load());
+            fprintf(o, "dropped island levels by the gap to the next level that stays below in their cell: none %ld, up to 0.5 yd %ld, 0.5 to 1.8 yd %ld, 1.8 to 5 yd %ld, more %ld; cells left without a level %ld\n",
+                    gIslSt.below[0].load(), gIslSt.below[1].load(), gIslSt.below[2].load(), gIslSt.below[3].load(), gIslSt.below[4].load(), gIslSt.emptyCells.load());
+        }
         fprintf(o, "verify levels %ld errors %ld max height error %.4f; pieces %ld errors %ld; portals %ld errors %ld; swim runs %ld errors %ld; tiles written %zu failed %ld\n",
                 T.verifyLevels, T.verifyErrors, T.maxHeightErr, T.verifyPieces, T.verifyPieceErrors, T.verifyPortals, T.verifyPortalErrors,
                 T.verifySwims, T.verifySwimErrors, index.size(), failed);

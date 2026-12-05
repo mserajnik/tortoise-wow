@@ -70,7 +70,7 @@ namespace MMAP
                 printf("Solid-model rule: %ld creature spawns from %s\n", n, e);
             }
             else
-                printf("Solid-model rule: no creature spawns (--spawns), so no area is kept for a spawn\n");
+                printf("Solid-model rule: no creature spawns (--spawns), so no area and no grid island is kept for a spawn\n");
         }
     }
 
@@ -992,6 +992,9 @@ namespace MMAP
             p.mapsDir = "maps";
             p.offMeshPath = m_offMeshFilePath ? m_offMeshFilePath : "";
             p.threads = int(std::max(1u, std::thread::hardware_concurrency()));
+            // live's minRegionArea: 30 x 30 voxels of 0.2667 yd, the grid's cell (TileBuilder's Recast settings)
+            p.minIsland = 900;
+            p.spawns = &spawnsFor(mapID);
             NavGridEncodeResult r;
             if (!NavGridEncodeMap(p, r))
             {
