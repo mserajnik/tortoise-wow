@@ -22,18 +22,19 @@ static const float LINK_TOL = 0.05f;
 static const float DERIVE_TOL = 0.02f;
 static int gCap = PIECE_CAP;
 static int gQuant = 8;      // steepness by majority per sheet of each Q x Q block (0: exact)
-static std::atomic<long> gQuantSteep{ 0 }, gQuantGround{ 0 }, gQuantKept{ 0 };
+static std::atomic<long> gQuantSteep{ 0 }, gQuantGround{ 0 }, gQuantKept{ 0 }, gQuantBarrier{ 0 };
 
 // the grid stage as the encoder reads it: steepness quantized (NavGridQuant.h)
 static void prepareStage(Dump& d)
 {
     if (gQuant <= 0)
         return;
-    long ns = 0, ng = 0, nk = 0;
-    NavGrid::quantSteep(d, gQuant, ns, ng, nk);
+    long ns = 0, ng = 0, nk = 0, nb = 0;
+    NavGrid::quantSteep(d, gQuant, ns, ng, nk, nb);
     gQuantSteep += ns;
     gQuantGround += ng;
     gQuantKept += nk;
+    gQuantBarrier += nb;
 }
 
 struct TileId
@@ -1550,6 +1551,7 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
     gQuantSteep = 0;
     gQuantGround = 0;
     gQuantKept = 0;
+    gQuantBarrier = 0;
 
     DIR* dd = opendir(dumpDir.c_str());
     std::vector<TileId> list;
@@ -2511,8 +2513,9 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
         fprintf(o, "%s map %d tiles %ld levels %ld (derived %ld, carried by models %ld) pieces %ld links %ld components %u (without steep %u) cap %d steep quantization %d\n",
                 E.name.c_str(), E.map, T.tiles, T.levels, T.derived, T.modelLevels, T.pieces, T.adj, ncomp, ncomp2, gCap, gQuant);
         fprintf(o, "blocks empty %ld uniform %ld sheet %ld general %ld\n", T.blocks[0], T.blocks[1], T.blocks[3], T.blocks[2]);
-        fprintf(o, "steep quantization: steep to ground %ld, ground to steep %ld, ground kept for passages %ld\n",
-                gQuantSteep.load() / (E.verify ? 3 : 2), gQuantGround.load() / (E.verify ? 3 : 2), gQuantKept.load() / (E.verify ? 3 : 2));
+        fprintf(o, "steep quantization: steep to ground %ld, ground to steep %ld, ground kept for passages %ld, steep kept for barriers %ld\n",
+                gQuantSteep.load() / (E.verify ? 3 : 2), gQuantGround.load() / (E.verify ? 3 : 2), gQuantKept.load() / (E.verify ? 3 : 2),
+                gQuantBarrier.load() / (E.verify ? 3 : 2));
         fprintf(o, "bytes %ld: entries %ld, cells %ld, piece lists %ld, pieces %ld, links %ld, components %ld, off-mesh %ld\n", T.fileBytes,
                 T.entryBytes, T.cellBytes - T.entryBytes, T.listBytes, T.pieceBytes, T.adjBytes, T.compBytes, T.offBytes);
         fprintf(o, "coarse nodes %ld, %ld bytes (in the total)\n", T.coarse, T.coarseBytes);
