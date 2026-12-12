@@ -325,18 +325,20 @@ namespace MMAP
                     const float ly = useS ? L.s : L.t;
                     const int y = rcClamp((int)floorf((ly - wc.bmin[1]) / wc.ch + 0.5f), 0, 0xffff);
                     unsigned char area = L.cls == MMAP::CN_GROUND ? AREA_GROUND : AREA_STEEP_SLOPE;
-                    if (area == AREA_GROUND)
-                        for (const rcSpan* ls = liquids->spans[c]; ls; ls = ls->next)
+                    // A steep slope under water at least the agent height deep is swim only, as flat ground there is;
+                    // under shallow water it stays steep ground, since a water transition would open it to walkers.
+                    const bool steep = area == AREA_STEEP_SLOPE;
+                    for (const rcSpan* ls = liquids->spans[c]; ls; ls = ls->next)
+                    {
+                        const int depth = (int)ls->smin - y;
+                        if (depth <= stepForGroundInheriteWater && depth >= 0)
                         {
-                            const int depth = (int)ls->smin - y;
-                            if (depth <= stepForGroundInheriteWater && depth >= 0)
-                            {
-                                if (depth >= inWaterGround)
-                                    area = ls->area;
-                                else if (ls->area == AREA_WATER)
-                                    area = AREA_WATER_TRANSITION;
-                            }
+                            if (depth >= inWaterGround)
+                                area = ls->area;
+                            else if (!steep && ls->area == AREA_WATER)
+                                area = AREA_WATER_TRANSITION;
                         }
+                    }
                     nWater += area != AREA_GROUND && area != AREA_STEEP_SLOPE;
                     const uint8 info = (uint8)((area & 15) | (L.terrain ? 16 : 0) | ((L.cls & 3) << 5));
                     const uint8* tb = (const uint8*)&L.t;
