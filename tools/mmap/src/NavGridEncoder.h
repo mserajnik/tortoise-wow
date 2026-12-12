@@ -19,9 +19,9 @@ struct NavGridEncodeParams
     int quant = 8;            // the steep quantization (0: exact steepness)
     bool verify = true;
     bool model = false;       // a transport model's grid
-    // Recast's minimum region area for the grid: an island (levels the links join, with no link to any other level)
-    // of fewer levels than this leaves the grid, unless a creature spawn stands on it, an off-mesh line ends on it
-    // or it reaches a tile edge (0: keep every island)
+    // Recast's minimum region area for the grid: an island (levels the links join, with no link to any other level,
+    // counted across tile edges) of fewer levels than this leaves the grid, unless a creature spawn stands on it or an
+    // off-mesh line ends on it (0: keep every island)
     int minIsland = 0;
     const std::vector<std::array<float, 3>>* spawns = nullptr;  // the map's creature spawns, world x, y, z
 };

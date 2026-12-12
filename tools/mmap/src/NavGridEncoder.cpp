@@ -45,12 +45,13 @@ struct TileId
 // The islands (NG 26), Recast's minimum region area for the grid. Recast drops every set of joined regions of fewer
 // than minRegionArea spans (900 on live's tiles) that does not reach its tile's border, and Detour then puts a unit
 // that stands there on the polygon below or beside it; the grid's tiny islands (the wall foot strips, crate and
-// barrel tops, lamp posts) instead caught units that stood next to them. An island here is a set of a tile's own
-// levels that the walk links, the swim links and the spawn exits join, with no link to or from any other level; one
-// of fewer than gIsl.minLevels levels leaves the grid unless it reaches into the border ring (it may go on in the
-// neighbour tile), a creature spawn stands on it (the level the search's locate picks for the spawn, with ties
-// within ISLAND_TIE) or an off-mesh line may end on it (a level within the line's radius across and 2 yd up or
-// down). Every place a walk can reach keeps its levels, as a walk reaches it over links.
+// barrel tops, lamp posts) instead caught units that stood next to them. An island here is a set of levels that the
+// walk links, the swim links and the spawn exits join, with no link to or from any other level; one of fewer than
+// gIsl.minLevels levels leaves the grid unless a creature spawn stands on it (the level the search's locate picks for
+// the spawn, with ties within ISLAND_TIE) or an off-mesh line may end on it (a level within the line's radius across
+// and 2 yd up or down). An island that crosses a tile edge counts with its levels and links in every tile it covers
+// (crossTileIslands); one that leaves the tile by a link the map-wide count does not follow (a swim link, a partner
+// outside the stage) stays. Every place a walk can reach keeps its levels, as a walk reaches it over links.
 static const float ISLAND_TIE = 0.05f;
 static const int ISLAND_BUCKETS = 8;
 static const int gIslandBounds[ISLAND_BUCKETS] = { 1, 2, 4, 10, 30, 100, 300, 1 << 30 };  // lower bounds of the sizes
@@ -65,6 +66,8 @@ struct IslandStats
 {
     std::atomic<long> dropped[ISLAND_BUCKETS] = {}, droppedLevels[ISLAND_BUCKETS] = {};
     std::atomic<long> keptSpawn{ 0 }, keptSpawnLevels{ 0 }, keptOff{ 0 }, keptEdge{ 0 }, keptEdgeLevels{ 0 };
+    // the islands that cross tile edges and leave the grid, their parts in the tiles and their levels
+    long across = 0, acrossParts = 0, acrossLevels = 0;
     // the dropped levels by the gap to the highest level that stays below them in their cell (none, up to 0.5, 1.8, 5,
     // more), and those whose cell keeps no level at all
     std::atomic<long> below[5] = {}, emptyCells{ 0 };
@@ -79,19 +82,32 @@ static int islandBucket(long n)
     return b;
 }
 
-// Removes the islands of tile (tix, tiz) from its grid stage; count: add them to gIslSt (once per tile).
-static void dropIslands(Dump& d, int tix, int tiz, bool count)
+// the flags of findIslands: a creature spawn stands on the level, an off-mesh line may end on it, it has a link into
+// the border ring that the map-wide count does not follow, it has a walk link into the ring (followed), the level
+// leaves the grid
+enum IslandFlag : uint8_t { IF_SPAWN = 1, IF_OFFMESH = 2, IF_RING = 4, IF_RINGWALK = 16, IF_DROP = 8 };
+
+// a walk link from an own level k into the border ring, with both cells as map-wide keys (cellKey) and both heights
+struct RingLink
 {
-    if (gIsl.minLevels <= 0)
-        return;
+    uint32_t k;
+    uint64_t own, far;
+    float tOwn, tFar;
+};
+static uint64_t cellKey(int GX, int GZ) { return ((uint64_t)(uint32_t)GX << 32) | (uint32_t)GZ; }
+
+// The islands of tile (tix, tiz)'s grid stage: par holds each own level's root (the smallest level of its set), size
+// the set's size at its root, and flag the IslandFlag reasons (at the root for the whole set); ring, if given, gets
+// the walk links into the border ring.
+static void findIslands(const Dump& d, int tix, int tiz, std::vector<uint32_t>& par, std::vector<uint32_t>& size,
+                        std::vector<uint8_t>& flag, std::vector<RingLink>* ring)
+{
     const int w = d.w, b = d.border;
     const uint32_t nl = (uint32_t)d.levels.size();
     auto ownCell = [&](int c) { return d.own(c % w, c / w); };
-    // per level: the union-find parent, and flags: 1 a creature spawn stands on it, 2 an off-mesh line may end on it,
-    // 4 it links into the border ring, 8 the level leaves the grid (at a root, 1 to 4 for the whole island)
-    std::vector<uint32_t> par(nl);
+    par.resize(nl);
     std::iota(par.begin(), par.end(), 0);
-    std::vector<uint8_t> flag(nl, 0);
+    flag.assign(nl, 0);
     auto find = [&](uint32_t x) {
         while (par[x] != x)
         {
@@ -100,8 +116,10 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
         }
         return x;
     };
-    // a link between level ka of cell ca and level kb of cell cb (kb < 0: a partner outside the stage)
-    auto link = [&](int ca, int64_t ka, int cb, int64_t kb) {
+    const int GX0 = (tix + 32) * TILE_CELLS - b, GZ0 = (tiz + 32) * TILE_CELLS - b;
+    // a link between level ka of cell ca and level kb of cell cb (kb < 0: a partner outside the stage); walk: a walk
+    // link, with dir its direction from ca
+    auto link = [&](int ca, int64_t ka, int cb, int64_t kb, bool walk, int dir) {
         const bool oa = ka >= 0 && ownCell(ca), ob = kb >= 0 && ownCell(cb);
         if (oa && ob)
         {
@@ -110,9 +128,23 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
                 par[std::max(ra, rb)] = std::min(ra, rb);
         }
         else if (oa)
-            flag[ka] |= 4;
+        {
+            if (!walk || kb < 0)
+                flag[ka] |= IF_RING;
+            else
+            {
+                flag[ka] |= IF_RINGWALK;
+                if (ring)
+                    ring->push_back({ (uint32_t)ka, cellKey(GX0 + ca % w, GZ0 + ca / w), cellKey(GX0 + cb % w, GZ0 + cb / w),
+                                      d.levels[ka].t, d.levels[kb].t });
+            }
+        }
         else if (ob)
-            flag[kb] |= 4;
+        {
+            // a ring level's walk link into the tile counts through the own level's link back, if it has one
+            const uint8_t back = walk ? d.levels[kb].con[(dir + 2) & 3] : 0xff;
+            flag[kb] |= back != 0xff && d.start[ca] + back == (uint32_t)ka ? IF_RINGWALK : IF_RING;
+        }
     };
     for (int c = 0; c < w * w; ++c)
     {
@@ -125,9 +157,9 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
                     continue;
                 const int ni = i + dirX(dir), nj = j + dirZ(dir);
                 if (ni < 0 || nj < 0 || ni >= w || nj >= w || nk >= d.count(ni + nj * w))
-                    link(c, k, -1, -1);
+                    link(c, k, -1, -1, true, dir);
                 else
-                    link(c, k, ni + nj * w, d.start[ni + nj * w] + nk);
+                    link(c, k, ni + nj * w, d.start[ni + nj * w] + nk, true, dir);
             }
     }
     for (const DSwim& x : d.swims)
@@ -135,9 +167,9 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
         const int ni = x.cell % w + dirX(x.dir) * x.gap, nj = x.cell / w + dirZ(x.dir) * x.gap;
         const int64_t ka = d.start[x.cell] + x.k;
         if (ni < 0 || nj < 0 || ni >= w || nj >= w || x.kb >= d.count(ni + nj * w))
-            link(x.cell, ka, -1, -1);
+            link(x.cell, ka, -1, -1, false, 0);
         else
-            link(x.cell, ka, ni + nj * w, d.start[ni + nj * w] + x.kb);
+            link(x.cell, ka, ni + nj * w, d.start[ni + nj * w] + x.kb, false, 0);
     }
     // the spawn exits (one-way moves out of a spawn area): their levels as pass A matches them
     for (const DExit& x : d.exits)
@@ -157,9 +189,9 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
         };
         const int64_t ka = lvl(x.cellA, x.sA), kb = lvl(x.cellB, x.sB);
         if (ka >= 0)
-            link(x.cellA, ka, kb >= 0 ? x.cellB : -1, kb);
+            link(x.cellA, ka, kb >= 0 ? x.cellB : -1, kb, false, 0);
         else if (kb >= 0)
-            link(x.cellB, kb, -1, -1);
+            link(x.cellB, kb, -1, -1, false, 0);
     }
     // the dump's cell coordinates of a world position: (X, Z) in cells, with the fraction
     const double gx0 = (double)(tix + 32) * TILE_CELLS - b, gz0 = (double)(tiz + 32) * TILE_CELLS - b;
@@ -200,7 +232,7 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
             }
         for (const auto& q : cand)
             if (q.first <= bd + ISLAND_TIE)
-                flag[q.second] |= 1;
+                flag[q.second] |= IF_SPAWN;
     }
     for (const auto& p : gIsl.offEnds)
     {
@@ -217,12 +249,11 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
                     continue;
                 for (uint32_t k = d.start[i + j * w]; k < d.start[i + j * w + 1]; ++k)
                     if (fabsf(d.levels[k].t - p[2]) <= 2.0f)
-                        flag[k] |= 2;
+                        flag[k] |= IF_OFFMESH;
             }
     }
-    // the islands' sizes and reasons to stay, at their roots; par holds each own level's root from here on, and the
-    // size sits in the root's entry of size
-    std::vector<uint32_t> size(nl, 0);
+    // the islands' sizes and reasons to stay, at their roots; par holds each own level's root from here on
+    size.assign(nl, 0);
     for (int c = 0; c < w * w; ++c)
         if (ownCell(c))
             for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
@@ -230,8 +261,145 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
                 const uint32_t r = find(k);
                 par[k] = r;
                 ++size[r];
-                flag[r] |= flag[k] & 7;
+                flag[r] |= flag[k] & (IF_SPAWN | IF_OFFMESH | IF_RING | IF_RINGWALK);
             }
+}
+
+// The islands that cross tile edges: every tile's sets of fewer than gIsl.minLevels levels that reach into the border
+// ring by walk links only, joined over those links to the neighbours' sets (the ring level is the neighbour's own
+// level at the same height within LINK_TOL); a joined set leaves the grid when it has fewer than gIsl.minLevels levels
+// in all and no link to a larger set, to a kept one or to a level the count does not find. drop gets per tile the
+// roots of the sets that leave.
+static void crossTileIslands(const std::vector<TileId>& list, int threads, std::map<std::pair<int, int>, std::vector<uint32_t>>& drop)
+{
+    struct Part { int tix, tiz; uint32_t root, size; };
+    struct End { uint64_t cell; float t; uint32_t part; };
+    struct Far { uint32_t part; uint64_t cell; float t; };
+    std::vector<Part> parts;
+    std::vector<End> ends;
+    std::vector<Far> fars;
+    std::mutex mu;
+    std::atomic<size_t> next(0);
+    std::vector<std::thread> th;
+    for (int t = 0; t < threads; ++t)
+        th.emplace_back([&] {
+            std::vector<uint32_t> par, size;
+            std::vector<uint8_t> flag;
+            std::vector<RingLink> ring;
+            for (;;)
+            {
+                const size_t i = next++;
+                if (i >= list.size())
+                    break;
+                Dump d;
+                if (!d.read(list[i].path))
+                    continue;
+                ring.clear();
+                findIslands(d, list[i].tix, list[i].tiz, par, size, flag, &ring);
+                auto cand = [&](uint32_t r) {
+                    return size[r] < (uint32_t)gIsl.minLevels && (flag[r] & IF_RINGWALK) && !(flag[r] & (IF_SPAWN | IF_OFFMESH | IF_RING));
+                };
+                std::map<uint32_t, uint32_t> local;  // root, the part's index in this tile
+                std::vector<Part> lp;
+                std::vector<End> le;
+                std::vector<Far> lf;
+                for (const RingLink& x : ring)
+                {
+                    const uint32_t r = par[x.k];
+                    if (!cand(r))
+                        continue;
+                    auto it = local.find(r);
+                    if (it == local.end())
+                    {
+                        it = local.emplace(r, (uint32_t)lp.size()).first;
+                        lp.push_back({ list[i].tix, list[i].tiz, r, size[r] });
+                    }
+                    le.push_back({ x.own, x.tOwn, it->second });
+                    lf.push_back({ it->second, x.far, x.tFar });
+                }
+                std::lock_guard<std::mutex> g(mu);
+                const uint32_t base = (uint32_t)parts.size();
+                parts.insert(parts.end(), lp.begin(), lp.end());
+                for (End& e : le)
+                {
+                    e.part += base;
+                    ends.push_back(e);
+                }
+                for (Far& f : lf)
+                {
+                    f.part += base;
+                    fars.push_back(f);
+                }
+            }
+        });
+    for (auto& t : th)
+        t.join();
+    std::sort(ends.begin(), ends.end(), [](const End& a, const End& b) { return a.cell != b.cell ? a.cell < b.cell : a.t < b.t; });
+    std::vector<uint32_t> up(parts.size());
+    std::iota(up.begin(), up.end(), 0);
+    auto find = [&](uint32_t x) {
+        while (up[x] != x)
+        {
+            up[x] = up[up[x]];
+            x = up[x];
+        }
+        return x;
+    };
+    std::vector<uint8_t> anchored(parts.size(), 0);
+    for (const Far& f : fars)
+    {
+        auto it = std::lower_bound(ends.begin(), ends.end(), f.cell, [](const End& e, uint64_t c) { return e.cell < c; });
+        int64_t best = -1;
+        float bd = LINK_TOL;
+        for (; it != ends.end() && it->cell == f.cell; ++it)
+            if (fabsf(it->t - f.t) <= bd)
+            {
+                bd = fabsf(it->t - f.t);
+                best = it->part;
+            }
+        if (best < 0)
+        {
+            anchored[f.part] = 1;
+            continue;
+        }
+        const uint32_t a = find(f.part), b = find((uint32_t)best);
+        if (a != b)
+            up[std::max(a, b)] = std::min(a, b);
+    }
+    std::vector<uint64_t> total(parts.size(), 0);
+    std::vector<uint8_t> keep(parts.size(), 0);
+    for (uint32_t q = 0; q < parts.size(); ++q)
+    {
+        const uint32_t r = find(q);
+        total[r] += parts[q].size;
+        keep[r] |= anchored[q];
+    }
+    for (uint32_t q = 0; q < parts.size(); ++q)
+    {
+        const uint32_t r = find(q);
+        if (keep[r] || total[r] >= (uint64_t)gIsl.minLevels)
+            continue;
+        drop[{ parts[q].tix, parts[q].tiz }].push_back(parts[q].root);
+        gIslSt.acrossParts++;
+        gIslSt.acrossLevels += parts[q].size;
+        gIslSt.across += r == q;
+    }
+    for (auto& kv : drop)
+        std::sort(kv.second.begin(), kv.second.end());
+}
+
+// Removes the islands of tile (tix, tiz) from its grid stage; across: the roots of its sets that cross a tile edge
+// and leave (crossTileIslands); count: add them to gIslSt (once per tile).
+static void dropIslands(Dump& d, int tix, int tiz, const std::vector<uint32_t>* across, bool count)
+{
+    if (gIsl.minLevels <= 0)
+        return;
+    const int w = d.w;
+    const uint32_t nl = (uint32_t)d.levels.size();
+    auto ownCell = [&](int c) { return d.own(c % w, c / w); };
+    std::vector<uint32_t> par, size;
+    std::vector<uint8_t> flag;
+    findIslands(d, tix, tiz, par, size, flag, nullptr);
     long nd = 0;
     for (int c = 0; c < w * w; ++c)
         if (ownCell(c))
@@ -240,10 +408,13 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
                 const uint32_t r = par[k];
                 if (size[r] >= (uint32_t)gIsl.minLevels)
                     continue;
-                const uint8_t keep = flag[r] & 7;
+                uint8_t keep = flag[r] & (IF_SPAWN | IF_OFFMESH | IF_RING);
+                const bool ringWalk = flag[r] & IF_RINGWALK;
+                if (!keep && ringWalk && !(across && std::binary_search(across->begin(), across->end(), r)))
+                    keep = IF_RING;
                 if (!keep)
                 {
-                    flag[k] |= 8;
+                    flag[k] |= IF_DROP;
                     ++nd;
                 }
                 if (count && r == k)
@@ -251,15 +422,18 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
                     const int bk = islandBucket(size[r]);
                     if (!keep)
                     {
-                        gIslSt.dropped[bk]++;
-                        gIslSt.droppedLevels[bk] += size[r];
+                        if (!ringWalk)
+                        {
+                            gIslSt.dropped[bk]++;
+                            gIslSt.droppedLevels[bk] += size[r];
+                        }
                     }
-                    else if (keep & 1)
+                    else if (keep & IF_SPAWN)
                     {
                         gIslSt.keptSpawn++;
                         gIslSt.keptSpawnLevels += size[r];
                     }
-                    else if (keep & 2)
+                    else if (keep & IF_OFFMESH)
                         gIslSt.keptOff++;
                     else
                     {
@@ -280,7 +454,7 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
             for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
             {
                 // levels ascend by height within a cell
-                if (!(flag[k] & 8))
+                if (!(flag[k] & IF_DROP))
                 {
                     keepsOne = true;
                     lastKept = d.levels[k].t;
@@ -300,7 +474,7 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
     {
         uint8_t sl = 0;
         for (uint32_t k = d.start[c]; k < d.start[c + 1]; ++k)
-            if (!(flag[k] & 8))
+            if (!(flag[k] & IF_DROP))
                 slot[k] = sl++;
     }
     for (int c = 0; c < w * w; ++c)
@@ -323,13 +497,13 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
     {
         DSwim x = d.swims[q];
         const uint32_t ka = d.start[x.cell] + x.k;
-        if (flag[ka] & 8)
+        if (flag[ka] & IF_DROP)
             continue;
         const int ni = x.cell % w + dirX(x.dir) * x.gap, nj = x.cell / w + dirZ(x.dir) * x.gap;
         if (ni >= 0 && nj >= 0 && ni < w && nj < w && x.kb < d.count(ni + nj * w))
         {
             const uint32_t kb = d.start[ni + nj * w] + x.kb;
-            if (flag[kb] & 8)
+            if (flag[kb] & IF_DROP)
                 continue;
             x.kb = slot[kb];
         }
@@ -343,7 +517,7 @@ static void dropIslands(Dump& d, int tix, int tiz, bool count)
         const uint32_t s0 = d.start[c], s1 = d.start[c + 1];
         d.start[c] = m;
         for (uint32_t k = s0; k < s1; ++k)
-            if (!(flag[k] & 8))
+            if (!(flag[k] & IF_DROP))
                 d.levels[m++] = d.levels[k];
     }
     d.start[w * w] = m;
@@ -540,6 +714,13 @@ struct Encoder
     // not link back to the neighbour's link
     struct Border { int tix, tiz, kind, side, i, j; float t, tb; int ter; };
     std::vector<Border> borders;
+    // per tile, the roots of its islands that cross a tile edge and leave the grid (crossTileIslands)
+    std::map<std::pair<int, int>, std::vector<uint32_t>> islandsAcross;
+    const std::vector<uint32_t>* acrossOf(int tix, int tiz) const
+    {
+        auto it = islandsAcross.find({ tix, tiz });
+        return it == islandsAcross.end() ? nullptr : &it->second;
+    }
 
     static int GXof(int tix, int i) { return (tix + 32) * TILE_CELLS + i; }
 
@@ -549,7 +730,7 @@ struct Encoder
         Dump d;
         if (!d.read(id.path))
             return;
-        dropIslands(d, id.tix, id.tiz, true);
+        dropIslands(d, id.tix, id.tiz, acrossOf(id.tix, id.tiz), true);
         prepareStage(d);
         OwnView o(d);
         std::vector<int32_t> piece;
@@ -668,7 +849,7 @@ struct Encoder
         Dump d;
         if (!d.read(id.path))
             return;
-        dropIslands(d, id.tix, id.tiz, false);
+        dropIslands(d, id.tix, id.tiz, acrossOf(id.tix, id.tiz), false);
         prepareStage(d);
         OwnView o(d);
         Stats st;
@@ -1435,6 +1616,7 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
     for (int k = 0; k < 5; ++k)
         gIslSt.below[k] = 0;
     gIslSt.emptyCells = 0;
+    gIslSt.across = gIslSt.acrossParts = gIslSt.acrossLevels = 0;
     printf("map %03d: %zu tiles, %zu off-mesh lines, islands under %d levels leave the grid (%zu creature spawns)\n", E.map, list.size(),
            E.offs.size(), gIsl.minLevels, gIsl.spawns.size());
     auto par = [&](auto&& fn) {
@@ -1456,6 +1638,12 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
         for (auto& t : th)
             t.join();
     };
+    if (gIsl.minLevels > 0)
+    {
+        crossTileIslands(list, threads, E.islandsAcross);
+        printf("islands across tile edges done\n");
+        fflush(stdout);
+    }
     par([&](const TileId& id, MapTerrain&) { E.passA(id); });
     printf("pass A done\n");
     fflush(stdout);
@@ -2105,7 +2293,7 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                         tileErrors[wi] = 1;
                         continue;
                     }
-                    dropIslands(d, tix, tiz, false);
+                    dropIslands(d, tix, tiz, E.acrossOf(tix, tiz), false);
                     prepareStage(d);
                     OwnView o(d);
                     std::vector<int32_t> piece;
@@ -2344,8 +2532,9 @@ bool NavGridEncodeMap(const NavGridEncodeParams& P, NavGridEncodeResult& R)
                 n += gIslSt.dropped[k];
                 nl += gIslSt.droppedLevels[k];
             }
-            fprintf(o, "; total %ld (%ld levels); kept for a creature spawn %ld (%ld levels), for an off-mesh line %ld, reaching into the border ring %ld (%ld levels)\n",
-                    n, nl, gIslSt.keptSpawn.load(), gIslSt.keptSpawnLevels.load(), gIslSt.keptOff.load(), gIslSt.keptEdge.load(), gIslSt.keptEdgeLevels.load());
+            fprintf(o, "; total %ld (%ld levels); across tile edges %ld (%ld parts, %ld levels); kept for a creature spawn %ld (%ld levels), for an off-mesh line %ld, reaching into the border ring %ld (%ld levels)\n",
+                    n, nl, gIslSt.across, gIslSt.acrossParts, gIslSt.acrossLevels, gIslSt.keptSpawn.load(), gIslSt.keptSpawnLevels.load(),
+                    gIslSt.keptOff.load(), gIslSt.keptEdge.load(), gIslSt.keptEdgeLevels.load());
             fprintf(o, "dropped island levels by the gap to the next level that stays below in their cell: none %ld, up to 0.5 yd %ld, 0.5 to 1.8 yd %ld, 1.8 to 5 yd %ld, more %ld; cells left without a level %ld\n",
                     gIslSt.below[0].load(), gIslSt.below[1].load(), gIslSt.below[2].load(), gIslSt.below[3].load(), gIslSt.below[4].load(), gIslSt.emptyCells.load());
         }
